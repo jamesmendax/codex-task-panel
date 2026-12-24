@@ -2,6 +2,16 @@
 
 Live, click-through task progress for the Windows **Antigravity 2.0** desktop app.
 
+![Antigravity Task Panel overview and composer preview](preview.png)
+
+| Right `Overview` rail | Composer toolbar | Light theme |
+| :---: | :---: | :---: |
+| <img src="sidebar.png" width="280" alt="Two of four tasks complete below Overview"> | <img src="toolbar.png" width="280" alt="Compact running pill with 2 / 4 counter"> | <img src="sidebar-light.png" width="280" alt="Light theme rail card"> |
+
+### Side-by-side with Codex Task Panel (`main`)
+
+![Codex vs Antigravity real GDI+ rendering comparison](compare.png)
+
 - **Zero extra clicks**: When the right `Overview` card is open with free vertical space below it, a full checklist card aligns directly underneath `Overview`. When an Artifact/Preview document opens in the right pane or the pane closes, the active step moves into the open gap in the composer toolbar below the message box.
 - **Zero idle memory**: No persistent MCP server or background daemon stays alive when idle. Antigravity lifecycle hooks spawn one lightweight `pythonw.exe -I -B -S` overlay only while work is active, then the overlay fades out ~3.2 s after completion (+2.0 s grace) and exits automatically (also exits if Antigravity closes or after 15 minutes without updates).
 - **Native data source**: Reads Antigravity's own `hooks.json` events (`SessionStart`, `PreInvocation`, `PostToolUse`, `PostInvocation`, `Stop` — **never** registers `PreToolUse`, so approval policies are untouched) plus the local `transcript.jsonl` / `transcript_full.jsonl` tail for built-in `update_steps` / `update_focus`.
