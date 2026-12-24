@@ -1,30 +1,11 @@
 """Locate unused space in the desktop summary rail or the composer toolbar."""
-from dataclasses import dataclass
-import sqlite3
-from activity import title_for, window_routes
+from collections import namedtuple
+from activity import titles, window_routes
 from accessibility import find_controls, interior
 
 
-@dataclass(frozen=True)
-class Place:
-    thread: str
-    center: int
-    base: int
-    width: int
-    maximum: int
-    scale: float
-    waiting: bool
-    form: str = "rail"
-
-
-@dataclass(frozen=True)
-class Anchor:
-    thread: str
-    editor: tuple
-    scale: float
-    waiting: bool
-    stop: bool
-    timer: bool
+Place = namedtuple("Place", "thread center base width maximum scale waiting form", defaults=["rail"])
+Anchor = namedtuple("Anchor", "thread editor scale waiting stop timer")
 
 
 def document_matches(window, controls):
@@ -196,12 +177,13 @@ def markers():
 
 
 def locate(client, window, threads):
+    import sqlite3
     try:
         routes = window_routes()
         active = [key for key in threads if key in routes]
         if not active:
             return None
-        names = {key: title_for(key) for key in routes}
+        names = titles(routes)
         for thread in active:
             title = names.get(thread)
             if not title or list(names.values()).count(title) != 1:
@@ -210,6 +192,8 @@ def locate(client, window, threads):
             # A sidebar entry alone does not identify the active document. Try every candidate.
             if not document_matches(window, controls):
                 continue
+            if any(role in ("dialog", "alertdialog", "menu", "listbox") for *_, role in controls):
+                return None
             timer = any(role == "timer" for *_, role in controls)
             hold = False
             if not timer:

@@ -1,11 +1,10 @@
 """Local UI identity, task state and liveness. The panel never persists task labels."""
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from collections import namedtuple
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import time
 import unicodedata
 
@@ -17,7 +16,8 @@ STATES = ("pending", "in_progress", "completed", "waiting", "blocked")
 FINISH_HOLD = 3.2
 FADE = .18
 STALE = 75
-EXPIRE = 15 * 60
+EXPIRE = 180
+MAX_AGE = 30 * 60
 
 
 def direct(path):
@@ -39,28 +39,6 @@ def identifier(value):
     return ""
 
 
-def identity(meta, supplied=None):
-    if not isinstance(meta, dict):
-        meta = {}
-    info = meta.get("x-codex-turn-metadata", {})
-    if isinstance(info, str):
-        try:
-            info = json.loads(info)
-        except (ValueError, RecursionError):
-            info = {}
-    if not isinstance(info, dict):
-        info = {}
-    ids = {identifier(x) for x in (meta.get("threadId"), info.get("thread_id")) if x}
-    if len(ids) > 1 or "" in ids:
-        raise ValueError("Inconsistent chat metadata")
-    if supplied is not None and (not identifier(supplied) or (ids and identifier(supplied) not in ids)):
-        raise ValueError("Wrong chat identifier")
-    thread = next(iter(ids), "") or identifier(supplied) or identifier(os.environ.get("CODEX_THREAD_ID"))
-    if not thread:
-        raise ValueError("Missing Codex chat metadata. Supply this chat's thread_id.")
-    return thread, identifier(info.get("turn_id") or meta.get("turnId"))
-
-
 def clean_rows(steps):
     if not isinstance(steps, list) or len(steps) > 16:
         raise ValueError("Use a list of up to 16 steps")
@@ -69,9 +47,9 @@ def clean_rows(steps):
         if not isinstance(row, dict) or set(row) != {"step", "status"}:
             raise ValueError("Each row requires step and status")
         text, state = row["step"], row["status"]
-        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 96:
+        if not isinstance(text, str) or not text.strip() or len(text) > 96:
             raise ValueError("Use short, nonempty task labels of at most 96 characters")
-        if state not in STATES:
+        if not isinstance(state, str) or state not in STATES:
             raise ValueError("Unknown step status")
         if any(unicodedata.category(ch) in ("Cc", "Cs", "Zl", "Zp") or
                ch in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069" for ch in text):
@@ -83,24 +61,27 @@ def clean_rows(steps):
     return tuple(rows)
 
 
-@dataclass(frozen=True)
-class Update:
-    thread: str
-    turn: str
-    rows: tuple
-    when: float
+class Update(namedtuple("Update", "thread turn rows when")):
+    __slots__ = ()
 
     @property
     def done(self):
         return bool(self.rows) and all(state == "completed" for _, state in self.rows)
 
-    @classmethod
-    def parse(cls, meta, arguments):
-        if not isinstance(arguments, dict) or set(arguments) - {"steps", "thread_id"}:
-            raise ValueError("Expected steps and optional thread_id only")
-        thread, turn = identity(meta, arguments.get("thread_id"))
-        rows = clean_rows(arguments.get("steps"))
-        return cls(thread, turn, rows, time.monotonic())
+
+def decode(line, thread, turn=""):
+    """Bind every frame to the host identity. Input cannot select a chat."""
+    if not identifier(thread):
+        raise ValueError("Missing host chat identifier")
+    if len(line) > 16384:
+        raise ValueError("Frame too large")
+    try:
+        value = json.loads(line)
+    except (ValueError, TypeError, RecursionError):
+        raise ValueError("Expected one JSON line") from None
+    if not isinstance(value, dict) or set(value) != {"steps"}:
+        raise ValueError("Expected steps only")
+    return Update(thread, turn, clean_rows(value["steps"]), time.monotonic())
 
 
 CHAT_ROUTE = re.compile(r"/(?:g/[^/?#]{1,180}/)?c/([A-Za-z0-9_-]{4,150})/?(?:[?#].*)?")
@@ -127,68 +108,94 @@ def parse_routes(items):
     return frozenset(local), frozenset(chats)
 
 
+def stamp(path):
+    info = path.stat()
+    return (info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+@lru_cache(maxsize=1)
+def _navigation(file, revision):
+    import sqlite3
+    direct(file)
+    db = sqlite3.connect(file.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=.04)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        entries = db.execute("SELECT value FROM settings WHERE key='desktop-last-route-v1' AND length(value) < 1024")
+        result = parse_routes(entries)
+    finally:
+        db.close()
+    if stamp(file) != revision:
+        raise OSError("Navigation changed")
+    return result
+
+
 def navigation():
-    """Only local and ChatGPT route identifiers. No conversation bodies or account data."""
-    file = direct(HOME / ".codex-global-state.sqlite")
-    # Another settings update can change this database while the route is being read.
-    # Retry a fresh read rather than treating a changed timestamp as a closed chat.
-    for _ in range(3):
-        stamp = file.stat().st_mtime_ns
-        db = sqlite3.connect(file.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=.04)
-        try:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA temp_store=MEMORY")
-            entries = db.execute("SELECT value FROM settings WHERE key='desktop-last-route-v1' AND length(value) < 1024")
-            result = parse_routes(entries)
-        finally:
-            db.close()
-        if stamp == file.stat().st_mtime_ns:
-            return result
-    return frozenset(), frozenset()
+    """Cache identifiers only until the desktop state changes. Ignore stale snapshots."""
+    file = HOME / ".codex-global-state.sqlite"
+    if Path(str(file) + "-wal").exists():
+        if Path(str(file) + "-wal").stat().st_size > 32:
+            raise OSError("Unexpected pending route journal")
+    return _navigation(file, stamp(file))
 
 
 def window_routes():
-    return navigation()[0]
+    local, chats = navigation()
+    return local | frozenset(k for k in chats if identifier(k))
 
 
-def title_for(thread):
-    """Look up only the specified thread's most recent name in the local title index."""
-    if not identifier(thread):
-        return None
-    file = direct(HOME / "session_index.jsonl")
-    key = thread.encode("ascii")
-    end = file.stat().st_size
+@lru_cache(maxsize=1)
+def _titles(file, revision, keys):
+    """Read the index once for all current routes, bounding partial records."""
+    direct(file)
+    outstanding = set(keys)
+    result = {}
+    end = revision[1]
     suffix = b""
     with file.open("rb") as source:
-        while end > 0:
+        while end > 0 and outstanding:
             length = min(65536, end)
             end -= length
             source.seek(end)
             lines = (source.read(length) + suffix).split(b"\n")
             if end:
-                suffix = lines.pop(0)
+                suffix = lines.pop(0)[:4096]
             for line in reversed(lines):
-                if key not in line[:128]:
+                if not any(k.encode("ascii") in line[:128] for k in outstanding):
                     continue
                 try:
                     value = json.loads(line)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, RecursionError):
                     continue
-                if isinstance(value, dict) and value.get("id") == thread:
+                if not isinstance(value, dict):
+                    continue
+                key = value.get("id")
+                if isinstance(key, str) and key in outstanding:
                     name = value.get("thread_name")
-                    return name if isinstance(name, str) and 0 < len(name) < 512 else None
-    return None
+                    if isinstance(name, str) and 0 < len(name) < 512 and "\0" not in name:
+                        result[key] = name
+                    outstanding.remove(key)
+    if stamp(file) != revision:
+        raise OSError("Index changed")
+    return result
+
+
+def titles(keys):
+    if len(keys) > 32 or not all(identifier(k) for k in keys):
+        return {}
+    file = HOME / "session_index.jsonl"
+    return _titles(file, stamp(file), tuple(sorted(keys)))
 
 
 def event_file(thread):
     if not identifier(thread):
         return None
     try:
-        date = datetime.fromtimestamp(int(thread.replace("-", "")[:12], 16)/1000, timezone.utc)
+        epoch = int(thread.replace("-", "")[:12], 16) / 1000
         for delta in (0, 1, -1):
-            day = date + timedelta(days=delta)
             try:
-                location = direct(HOME / "sessions" / day.strftime("%Y/%m/%d"))
+                day = time.strftime("%Y/%m/%d", time.gmtime(epoch + 86400 * delta))
+                location = direct(HOME / "sessions" / day)
             except FileNotFoundError:
                 continue
             matches = list(location.glob("rollout-*-"+thread+".jsonl"))
@@ -217,21 +224,20 @@ class Activity:
                 self.path = None
 
     def observe(self, now):
-        if now - self.last_read < .42 or self.end:
+        if now - self.last_read < .55 or self.end or self.update.done:
             return
         self.last_read = now
         if self.path is None:
             return
         try:
-            file = direct(self.path)
-            size = file.stat().st_size
+            size = self.path.stat().st_size
             if size == self.offset:
                 return
             if size < self.offset:
                 self.end = True
                 return
             delta = size - self.offset
-            with file.open("rb") as source:
+            with direct(self.path).open("rb") as source:
                 start = max(self.offset, size-131072)
                 source.seek(start)
                 data = source.read(size-start)
@@ -260,12 +266,12 @@ class Activity:
     def expired(self, now):
         if self.update.done:
             return now - self.update.when >= FINISH_HOLD
-        return self.end or now - self.signal >= EXPIRE
+        return self.end or now - self.signal >= EXPIRE or now - self.update.when >= MAX_AGE
 
     def display(self, now, waiting=False):
         if self.expired(now):
             return ()
-        late = now - self.signal >= STALE
+        late = now - self.update.when >= STALE
         if not late and not waiting:
             return self.update.rows
         reason = "No recent update" if late else "Waiting"

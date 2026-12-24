@@ -1,4 +1,4 @@
-"""Install in place. Run with an isolated, 64-bit Windows Python 3.11 or newer."""
+"""Install the on-demand Windows skill. Run with an isolated, 64-bit Windows Python 3.11 or newer."""
 import argparse
 from contextlib import suppress
 import hashlib
@@ -12,11 +12,12 @@ import tempfile
 import tomllib
 
 ROOT = Path(__file__).absolute().parent
-SERVER = ROOT / "scripts" / "progress_server.py"
-NAME = "live_task_progress"
+SERVER = ROOT / "scripts" / "progress_session.py"
+VERSION = "2.0.0"
+MODULES = ("accessibility", "activity", "codex_window", "painting", "panel", "placement", "progress_session")
 SKILL = "live-task-progress"
 LABEL = "Codex Task Panel"
-POLICY = """## Live task progress
+LEGACY_POLICY = """## Live task progress
 
 For work that uses tools or commands, use the live-task-progress skill and
 the live_task_progress server's set_tasks tool. Send the full ordered list
@@ -24,6 +25,16 @@ before starting, when a step or requirement changes, when waiting or blocked,
 and after verification. Keep one current row until all work is complete.
 Skip chat-only replies, internal subagents and requests to hide progress.
 Continue normally if the tool is unavailable. Never include sensitive details."""
+
+
+LEGACY_SKILL = "8e35c6e4e0091c5d562737bf472f75c7da23318fbcd314239463505c6be34875"
+POLICY = """## Live task progress
+
+Use the live-task-progress skill for user-facing local desktop tasks with tools.
+Start its temporary StartPanel.cmd launcher once per task, keep the ordered
+steps current through verification and finish or clear the panel before replying.
+Skip chat-only replies, internal subagents and requests to hide progress.
+If the launcher is unavailable, continue normally."""
 
 
 def validate(path):
@@ -48,30 +59,40 @@ def read(path):
         return None
 
 
-def python():
-    executable = Path(sys.executable).with_name("pythonw.exe")
+def shell():
+    return Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+
+
+def skill_text(directory):
+    template = read(ROOT / "SKILL.md")
+    if not template:
+        raise ValueError("Missing skill template. Extract the whole project.")
+    text = template.decode("utf-8").replace("\r\n", "\n")
+    for marker, value in [("__PANEL_DIRECTORY__", directory), ("__COMMAND_SHELL__", shell())]:
+        if text.count(marker) != 1:
+            raise ValueError("Unexpected skill template.")
+        text = text.replace(marker, json.dumps(str(value)))
+    return text.encode("utf-8")
+
+
+def launcher(home, scratch=None):
+    def quote(path):
+        value = str(path)
+        if any(ch in value for ch in '"\r\n\0'):
+            raise ValueError("Unexpected path character.")
+        return value.replace("%", "%%")
+
+    executable = Path(sys.executable).with_name("python.exe")
     if not executable.is_file():
-        raise ValueError("Install standard 64-bit CPython with pythonw.exe.")
-    return executable
-
-
-def configuration(home):
-    def quote(value):
-        return json.dumps(str(value), ensure_ascii=False)
-
-    return f"""[mcp_servers.live_task_progress]
-command = {quote(python())}
-args = ["-I", "-B", "-S", "-u", "-X", "utf8", {quote(SERVER)}]
-cwd = {quote(SERVER.parent)}
-enabled = true
-startup_timeout_sec = 8
-tool_timeout_sec = 6
-
-[mcp_servers.live_task_progress.env]
-LIVE_TASK_HOME = {quote(home)}
-LIVE_TASK_DESKTOP = "1"
-PYTHONDONTWRITEBYTECODE = "1"
-""".rstrip()
+        raise ValueError("Use a standard Windows build of Python.")
+    lines = ["@echo off", "setlocal DisableDelayedExpansion", "chcp 65001 >nul"]
+    if scratch:
+        for name in ("TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                     "PYTHONPYCACHEPREFIX"):
+            lines.append(f'set "{name}={quote(scratch)}"')
+    lines.append(f'set "LIVE_TASK_HOME={quote(home)}"')
+    lines.append(f'"{quote(executable)}" -I -B -S -u -X utf8 "%~dp0scripts\\progress_session.py"')
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
 def managed(original, body, markdown, remove):
@@ -113,44 +134,103 @@ def managed(original, body, markdown, remove):
     return data
 
 
+def legacy_config(data):
+    """Only remove a self-identified 1.1.3 block with an intact checksum."""
+    parsed = tomllib.loads((data or b"").decode("utf-8-sig"))
+    servers = parsed.get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("Unexpected server table.")
+    if "live_task_progress" not in servers:
+        return data
+    error = "A different or edited progress server exists. Review it before installing."
+    if not data or data.count(b"# BEGIN Codex Task Panel ") != 1:
+        raise ValueError(error)
+    block = data.split(b"# BEGIN Codex Task Panel ", 1)[1]
+    if b"\n" not in block or b"# END Codex Task Panel" not in block:
+        raise ValueError(error)
+    body = block.split(b"\n", 1)[1].split(b"# END Codex Task Panel", 1)[0]
+    body = body.decode().replace("\r\n", "\n").removesuffix("\n")
+    record = tomllib.loads(body)
+    only = record.get("mcp_servers", {})
+    if set(record) != {"mcp_servers"} or set(only) != {"live_task_progress"}:
+        raise ValueError(error)
+    args = only["live_task_progress"].get("args", [])
+    if not args or not isinstance(args[-1], str) or Path(args[-1]).name != "progress_server.py":
+        raise ValueError(error)
+    after = managed(data, body, False, True)
+    del servers["live_task_progress"]
+    if not servers:
+        parsed.pop("mcp_servers", None)
+    check = tomllib.loads((after or b"").decode("utf-8-sig"))
+    if not check.get("mcp_servers"):
+        check.pop("mcp_servers", None)
+    if check != parsed:
+        raise ValueError(error)
+    return after
+
+
+def payload(home, folder, scratch=None):
+    result = {folder / "SKILL.md": skill_text(folder),
+              folder / "StartPanel.cmd": launcher(home, scratch)}
+    for module in MODULES:
+        name = module + ".py"
+        data = read(ROOT / "scripts" / name)
+        if not data:
+            raise ValueError(f"Missing {name}. Extract the whole project.")
+        result[folder / "scripts" / name] = data
+    return result
+
+
 def plan(home, user, remove=False):
-    config = home / "config.toml"
-    override = home / "AGENTS.override.md"
-    ordinary = home / "AGENTS.md"
-    skill = user / ".agents" / "skills" / SKILL / "SKILL.md"
-    validate(SERVER)
     validate(home)
+    folder = validate(user / ".agents" / "skills" / SKILL)
+    skill = folder / "SKILL.md"
+    override, ordinary = home / "AGENTS.override.md", home / "AGENTS.md"
     legacy = home / "skills" / SKILL
     if not remove and (legacy.exists() or legacy.is_symlink()):
-        raise ValueError(f"Existing skill at {legacy}. Keep only one installation.")
-    before = read(config)
-    after = managed(before, configuration(home), False, remove)
-    old = tomllib.loads((before or b"").decode("utf-8-sig"))
-    new = tomllib.loads((after or b"").decode("utf-8-sig"))
-    if not remove and before != after and NAME in old.get("mcp_servers", {}):
-        raise ValueError("A progress server already exists.")
-    if not remove and NAME not in new.get("mcp_servers", {}):
-        raise ValueError("Cannot configure the panel in this TOML file.")
-    changes = [(config, before, after)]
-    old_override, old_ordinary = read(override), read(ordinary)
-    selected = override if (old_override or b"").decode("utf-8-sig").strip() else ordinary
-    for target, data in [(ordinary, old_ordinary), (override, old_override)]:
-        if remove or target == selected:
-            changes.append((target, data, managed(data, POLICY, True, remove)))
-        elif b"BEGIN Codex Task Panel" in (data or b""):
-            raise ValueError("The active global instruction file changed. Uninstall first.")
-    content = read(ROOT / "SKILL.md")
-    if not content:
-        raise ValueError("Missing SKILL.md. Extract the entire project.")
+        raise ValueError(f"Existing custom installation at {legacy}. Review it first.")
+    if ROOT == folder or ROOT.is_relative_to(folder):
+        raise ValueError("Run setup from a folder outside the installed skill.")
     previous = read(skill)
-    if previous is not None and previous != content:
-        raise ValueError(f"Another or edited skill exists at {skill}")
-    if previous is not None and b"BEGIN Codex Task Panel" not in (before or b""):
-        raise ValueError("Cannot confirm ownership of the existing skill.")
-    if previous is None and skill.parent.exists() and not remove and any(skill.parent.iterdir()):
-        raise ValueError(f"Skill directory already in use at {skill.parent}")
-    changes.append((skill, previous, None if remove else content))
-    return [item for item in changes if item[1] != item[2]]
+    existing = previous is not None
+    is_old = existing and hashlib.sha256(previous.replace(b"\r\n", b"\n")).hexdigest() == LEGACY_SKILL
+    config = home / "config.toml"
+    before = read(config)
+    after = before if remove and not is_old else legacy_config(before)
+    if is_old != (before != after):
+        raise ValueError("Incomplete original installation. Review the old server and skill first.")
+    changes = []
+    if before != after:
+        changes.append((config, before, after))
+    a, b = read(ordinary), read(override)
+    selected = override if (b or b"").decode("utf-8-sig").strip() else ordinary
+    if is_old and sum(b"BEGIN Codex Task Panel" in (v or b"") for v in (a, b)) != 1:
+        raise ValueError("Original panel instruction missing or duplicated.")
+    for dest, data in [(ordinary, a), (override, b)]:
+        result = managed(data, LEGACY_POLICY, True, True) if is_old else data
+        if (remove and not is_old) or (not remove and dest == selected):
+            result = managed(result, POLICY, True, remove)
+        elif b"BEGIN Codex Task Panel" in (result or b""):
+            raise ValueError("The global instruction file changed. Uninstall first.")
+        if data != result:
+            changes.append((dest, data, result))
+    files = payload(home, folder)
+    if folder.exists() and not existing and not remove and any(folder.iterdir()):
+        raise ValueError(f"Another installation occupies {folder}")
+    if not remove and (folder / "scripts").exists():
+        validate(folder / "scripts")
+        if any(x not in files for x in (folder / "scripts").iterdir()):
+            raise ValueError("Unexpected file in the installed scripts directory.")
+    for path, content in files.items():
+        current = read(path)
+        if current is not None and not (path == skill and is_old) and current != content:
+            raise ValueError(f"Existing or edited file. Review {path}")
+        if current is not None and not existing:
+            raise ValueError(f"Cannot verify ownership of {path}")
+        next_data = None if remove else content
+        if next_data != current:
+            changes.append((path, current, next_data))
+    return changes
 
 
 def replace(path, original, target):
@@ -179,12 +259,14 @@ def replace(path, original, target):
         temp.unlink(missing_ok=True)
 
 
-def apply(changes):
+def apply(changes, verify=None):
     applied = []
     try:
         for path, before, after in changes:
             replace(path, before, after)
             applied.append((path, before, after))
+        if verify:
+            verify()
     except BaseException:
         for path, before, after in reversed(applied):
             try:
@@ -195,18 +277,25 @@ def apply(changes):
     for path, _, after in changes:
         if path.name == "SKILL.md" and after is None:
             with suppress(OSError):
+                (path.parent / "scripts").rmdir()
+            with suppress(OSError):
                 path.parent.rmdir()
 
 
-def check(home):
-    server = tomllib.loads(configuration(home))["mcp_servers"][NAME]
-    data = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}' + b"\n"
-    result = subprocess.run([server["command"], *server["args"]], cwd=server["cwd"],
-                            env={**os.environ, **server["env"]}, input=data,
-                            capture_output=True, timeout=10, check=True)
-    if json.loads(result.stdout)["result"]["tools"][0]["name"] != "set_tasks":
-        raise ValueError("The server did not advertise set_tasks.")
-    print("Server OK. The local set_tasks tool responded.")
+def check(home, folder):
+    script = folder / "scripts" / "progress_session.py"
+    test = subprocess.run([sys.executable, "-I", "-B", "-S", "-X", "utf8", str(script), "--check"],
+                          cwd=folder, capture_output=True, check=True, timeout=12)
+    if f"TaskPanel ready {VERSION}".encode() not in test.stdout:
+        raise ValueError("Unexpected panel version.")
+    sample = {"steps": [{"step": "Verify startup", "status": "in_progress"}]}
+    result = subprocess.run([str(shell()), "/d", "/c", ".\\StartPanel.cmd"],
+                            cwd=folder, capture_output=True, timeout=12,
+                            env={**os.environ, "CODEX_THREAD_ID": "00000000-0000-4000-8000-000000000001"},
+                            input=(json.dumps(sample) + '\n{"steps":[]}\n').encode())
+    if result.returncode or b"accepted 0/1" not in result.stdout or b"cleared" not in result.stdout:
+        raise ValueError("Launcher did not accept and clear the sample. Check your Python installation.")
+    print(f"Panel {VERSION} started and exited successfully.")
     for name in (".codex-global-state.sqlite", "session_index.jsonl"):
         state = "found" if (home / name).is_file() else "missing"
         print(f"Desktop data {name} is {state}.")
@@ -222,6 +311,7 @@ def main():
         raise ValueError("Use 64-bit Python 3.11 or later on Windows.")
     user = Path.home()
     home = Path(os.environ.get("CODEX_HOME") or user / ".codex")
+    folder = user / ".agents" / "skills" / SKILL
     print(f"Codex home is {home}")
     changes = plan(home, user, args.action == "uninstall")
     for path, _, _ in changes:
@@ -231,12 +321,11 @@ def main():
     if args.action == "check":
         if changes:
             raise ValueError("Installation incomplete. Review the paths above and run install.")
-        check(home)
+        check(home, folder)
         return
     if changes:
-        if args.action == "install":
-            check(home)
-        apply(changes)
+        verify = (lambda: check(home, folder)) if args.action == "install" else None
+        apply(changes, verify)
         print("Done. Restart the desktop app after saving your work.")
     else:
         print("Already in the requested state.")

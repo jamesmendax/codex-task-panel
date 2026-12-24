@@ -1,5 +1,9 @@
 """Windows checks with a temporary profile. No desktop input or network calls."""
+import io
 import json
+import hashlib
+import sqlite3
+import time
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +15,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).absolute().parent
 sys.path.extend([str(ROOT), str(ROOT / "scripts")])
 import setup_panel as setup
-from activity import Activity, Update, clean_rows, identity, parse_routes
+import activity
+import progress_session
+from activity import Activity, Update, clean_rows, decode, parse_routes
 from painting import Drawing, stop
 from placement import Anchor, rail, toolbar
 
@@ -33,7 +39,7 @@ class Install(unittest.TestCase):
         self.skill = self.user / ".agents" / "skills" / setup.SKILL / "SKILL.md"
         self.env = dict(os.environ, USERPROFILE=str(self.user), HOME=str(self.user),
                         CODEX_HOME=str(self.home), LIVE_TASK_HOME=str(self.home),
-                        LIVE_TASK_DESKTOP="0")
+                        CODEX_THREAD_ID=CHAT)
 
     def call(self, *options):
         result = subprocess.run([sys.executable, "-I", "-B", "-S", "-X", "utf8",
@@ -46,8 +52,9 @@ class Install(unittest.TestCase):
         self.call("install", "--dry-run")
         self.assertFalse(self.conf.exists() or self.skill.exists())
         self.call("install")
-        self.assertIn(b"Server OK", self.call("check"))
-        self.assertEqual(self.skill.read_bytes(), (ROOT / "SKILL.md").read_bytes())
+        self.assertIn(b"started and exited", self.call("check"))
+        self.assertFalse(self.conf.exists())
+        self.assertEqual(self.skill.read_bytes(), setup.skill_text(self.skill.parent))
         self.assertIn(b"Already", self.call("install"))
         self.call("uninstall")
         self.assertFalse(any(p.exists() for p in [self.conf, self.notes, self.skill]))
@@ -87,7 +94,7 @@ class Install(unittest.TestCase):
         self.notes.write_bytes(self.notes.read_bytes().replace(b"Skip", b"Keep"))
         with self.assertRaises(ValueError):
             setup.plan(self.home, self.user, True)
-        self.assertTrue(self.conf.exists())
+        self.assertTrue(self.skill.exists())
 
     def test_roll_back_on_conflict(self):
         self.conf.write_bytes(b"# existing")
@@ -98,31 +105,141 @@ class Install(unittest.TestCase):
         self.assertEqual(self.conf.read_bytes(), b"# existing")
         self.assertEqual(self.notes.read_bytes(), b"Concurrent edit")
 
-    def test_protocol_and_window_worker(self):
-        def send(steps):
-            return ("tools/call", {"name": "set_tasks", "_meta": {"threadId": CHAT},
-                                   "arguments": {"steps": steps}})
-        messages = [("initialize", {"protocolVersion": "2025-06-18"}),
-                    ("tools/list", {}), send([TASK]), send([TASK, TASK]),
-                    send([dict(TASK, status="completed")]), send([])]
-        payload = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": v})
-                          + "\n" for i, (m, v) in enumerate(messages))
-        result = subprocess.run([sys.executable, "-I", "-B", "-S", "-u", "-X", "utf8",
-                                 str(setup.SERVER)], input=payload.encode(),
-                                capture_output=True, env=self.env, timeout=12, check=True)
-        answers = [json.loads(row)["result"] for row in result.stdout.splitlines()]
-        self.assertEqual(answers[0]["serverInfo"]["version"], "1.1.3")
-        self.assertEqual(answers[1]["tools"][0]["name"], "set_tasks")
-        self.assertEqual([x["isError"] for x in answers[2:]], [False, True, False, False])
+    def test_upgrade_without_overwriting_other_settings(self):
+        original = b'[mcp_servers.other]\ncommand = "other"'
+        body = '[mcp_servers.live_task_progress]\nargs = ["progress_server.py"]'
+        self.conf.write_bytes(setup.managed(original, body, False, False))
+        self.notes.write_bytes(setup.managed(b"Global notes", setup.LEGACY_POLICY, True, False))
+        self.skill.parent.mkdir(parents=True)
+        self.skill.write_bytes(b"old test skill")
+        with patch.object(setup, "LEGACY_SKILL", hashlib.sha256(self.skill.read_bytes()).hexdigest()):
+            setup.apply(setup.plan(self.home, self.user))
+        self.assertEqual(self.conf.read_bytes(), original)
+        self.assertNotIn(b"set_tasks", self.notes.read_bytes())
+        self.assertIn(b"StartPanel.cmd", self.skill.read_bytes())
+        setup.apply(setup.plan(self.home, self.user, True))
+        self.assertEqual(self.notes.read_bytes(), b"Global notes")
+        self.assertFalse(self.skill.parent.exists())
+
+    def test_rollback_on_failed_launch(self):
+        def fail():
+            raise OSError("Launch failed")
+        self.notes.write_bytes(b"My instructions")
+        with self.assertRaises(OSError):
+            setup.apply(setup.plan(self.home, self.user), fail)
+        self.assertEqual(self.notes.read_bytes(), b"My instructions")
+        self.assertFalse(self.skill.exists())
+
+    def test_edited_launcher_is_preserved(self):
+        setup.apply(setup.plan(self.home, self.user))
+        cmd = self.skill.with_name("StartPanel.cmd")
+        cmd.write_bytes(b"custom command")
+        with self.assertRaises(ValueError):
+            setup.plan(self.home, self.user, True)
+        self.assertEqual(cmd.read_bytes(), b"custom command")
+
+    def test_no_task_rejected_and_repeat_start(self):
+        cmd = [sys.executable, "-I", "-B", "-S", "-u", "-X", "utf8", str(setup.SERVER)]
+        failed = subprocess.run(cmd, env={**self.env, "CODEX_THREAD_ID": ""}, input=b"",
+                                capture_output=True, timeout=10)
+        self.assertNotEqual(failed.returncode, 0)
+        for _ in range(3):
+            request = b'{"steps":42}\n' + json.dumps({"steps": [TASK]}).encode() + b'\r{"steps":[]}\r'
+            result = subprocess.run(cmd, env=self.env, input=request, capture_output=True,
+                                    timeout=10, check=True)
+            self.assertIn(b"rejected", result.stdout)
+            self.assertIn(b"accepted 0/1", result.stdout)
+            self.assertIn(b"cleared", result.stdout)
+            self.assertNotIn(TASK["step"].encode(), result.stdout)
+
+    def child(self, thread):
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-S", "-u", "-X", "utf8",
+                                 str(setup.SERVER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={**self.env, "CODEX_THREAD_ID": thread})
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_concurrent_cancel_and_finish(self):
+        first, second = self.child(CHAT), self.child(OTHER)
+        frame = json.dumps({"steps": [TASK]}).encode() + b"\n"
+        for proc in (first, second):
+            proc.stdin.write(frame)
+            proc.stdin.flush()
+        first.stdin.write(b'{"steps":[]}\r')
+        first.stdin.flush()
+        self.assertEqual(first.wait(timeout=10), 0)
+        self.assertIsNone(second.poll())
+        second.stdin.write(frame.replace(b"in_progress", b"completed"))
+        second.stdin.flush()
+        self.assertEqual(second.wait(timeout=10), 0)
+        self.assertIn(b"cleared", first.stdout.read())
+        self.assertIn(b"accepted 1/1", second.stdout.read())
+
+    def test_host_disconnect(self):
+        proc = self.child(CHAT)
+        proc.stdin.write(json.dumps({"steps": [TASK]}).encode() + b"\n")
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=8), 0)
+        self.assertIn(b"accepted 0/1", proc.stdout.read())
+
+    def test_routes_refresh_when_data_changes(self):
+        file = self.home / ".codex-global-state.sqlite"
+        db = sqlite3.connect(file)
+        with patch.object(activity, "HOME", self.home):
+            try:
+                db.execute("CREATE TABLE settings (key,value)")
+                for key in [CHAT, OTHER]:
+                    db.execute("DELETE FROM settings")
+                    db.execute("INSERT INTO settings VALUES ('desktop-last-route-v1',?)",
+                               (json.dumps("/local/" + key),))
+                    db.commit()
+                    os.utime(file, (time.time(), time.time() + (1 if key == OTHER else 0)))
+                    self.assertEqual(activity.window_routes(), {key})
+            finally:
+                db.close()
+
+    def test_cancel_event_ends_session(self):
+        sample = self.home / "example.jsonl"
+        sample.write_bytes(b"")
+        with patch("activity.event_file", return_value=sample):
+            task = Activity(Update(CHAT, OTHER, clean_rows([TASK]), 0))
+        event = json.dumps({"timestamp":"2026-01-01T00:00:00Z","type":"event_msg",
+                            "payload":{"type":"turn_aborted","turn_id":OTHER}}, separators=(",", ":")).encode()
+        sample.write_bytes(event[:45])
+        task.observe(1)
+        self.assertFalse(task.expired(1))
+        with sample.open("ab") as f:
+            f.write(event[45:]+b"\n")
+        task.observe(2)
+        self.assertTrue(task.expired(2))
 
 
 class Display(unittest.TestCase):
-    def test_identity_and_routes(self):
+    def test_frames_cannot_target_another_thread(self):
         with self.assertRaises(ValueError):
-            identity({"threadId": CHAT}, OTHER)
-        self.assertEqual(identity({"x-codex-turn-metadata": {"thread_id": CHAT}})[0], CHAT)
+            decode(json.dumps({"steps": [TASK], "thread_id": OTHER}), CHAT)
+        valid = decode(json.dumps({"steps": [TASK]}), CHAT)
+        self.assertEqual(valid.thread, CHAT)
         self.assertEqual(parse_routes([(json.dumps("/local/" + CHAT),),
                                        (json.dumps("/c/example"),)]), ({CHAT}, {"example"}))
+
+    def test_oversize_recovery(self):
+        frames = []
+        progress_session.receive(io.BytesIO(b"x"*22000+b'\r\n{"steps":[]}\n'), frames.append)
+        self.assertEqual(frames, [b"!", b'{"steps":[]}', None])
+
+    def test_task_deadlines(self):
+        with patch("activity.event_file", return_value=None):
+            task = Activity(Update(CHAT, "", clean_rows([TASK]), 0))
+        self.assertTrue(task.expired(activity.EXPIRE + 1))
+        task.signal = activity.MAX_AGE
+        self.assertTrue(task.expired(activity.MAX_AGE + 1))
 
     def test_invalid_rows(self):
         for rows in ([TASK] * 17, [TASK, TASK], [dict(TASK, status="pending")],

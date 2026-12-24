@@ -1,22 +1,60 @@
 ---
 name: live-task-progress
-description: Show live steps for this conversation in Codex Task Panel. Use for tool calls, commands and multi-step work in local desktop chats, unless the user opts out. Skip internal subagents and chat-only answers.
+description: Show live steps in Codex Task Panel on Windows for user-facing tool work. Start one temporary panel for the task and finish or clear it before replying. Skip chat-only answers, internal subagents and opted-out users.
 metadata:
-  version: "1.1.3"
+  version: "2.0.0"
 ---
 
 # Live task progress
 
-Use the local `live_task_progress` server's `set_tasks` tool. In code mode its name is `mcp__live_task_progress__set_tasks`. One coordinating assistant owns the list. Keep normal progress messages for findings and important decisions.
+For a local desktop task, open one short-lived panel after the opening message and any required title check. Use the installed launcher below only. There is no persistent MCP server. Do not start a panel in response to a progress call itself. Never open another window, change focus or send a list to a different session.
 
-1. Before tool work, send the full ordered list of short, concrete outcomes in the user's language. Include verification. Prefer one to eight steps. Leave out secrets, private paths, file contents and raw output.
-2. Resend the complete list on each transition. Use `completed` for verified results and `pending` for future work. Mark exactly one current row `in_progress`, `waiting` or `blocked` until everything is complete. Use `waiting` for an actual dependency and `blocked` for work that cannot proceed. Keep running operations in progress.
-3. When requirements change, update the list before continuing. Keep valid results, reopen invalidated checks and remove obsolete items. Never mark cancelled work complete. Send an empty list to dismiss cancelled work or when the user hides the panel.
-4. When every result is verified, send all rows as `completed` before the final reply. Leave unresolved work visibly unfinished. Start a new list on the next request.
-5. Let the host identify the chat. Supply `thread_id` only after a missing-metadata error and only if you know this exact thread's UUID. Never guess. If unavailable, continue the task and mention the limitation once. Do not open a new window or change focus.
+## Start once per task
 
-Example input
+Use the local command tool with a terminal and a short yield. The launcher must run on the interactive Windows desktop to find the app's window. Follow host permission rules. If a desktop launch requires approval, request it for this exact launcher only. Never grant permissions yourself. In code mode, use the following pattern with your own first snapshot.
 
-```json
-{"steps":[{"step":"Read the guide","status":"completed"},{"step":"Check examples","status":"in_progress"},{"step":"Report findings","status":"pending"}]}
+```js
+// @exec: {"yield_time_ms": 1}
+const steps = [
+  {step:"Read the brief",status:"in_progress"},
+  {step:"Check the result",status:"pending"}
+]
+const panel = await tools.exec_command({
+  cmd: ".\\StartPanel.cmd", workdir: __PANEL_DIRECTORY__,
+  shell: __COMMAND_SHELL__, login:false, tty:true, yield_time_ms:500,
+  sandbox_permissions:"require_escalated",
+  justification:"Allow the temporary task panel to appear in the Windows desktop app for this task?"
+})
+if (panel.session_id && panel.output.includes("ready 2.0.0")) {
+  store("panelSession",panel.session_id)
+  const result = await tools.write_stdin({session_id:panel.session_id,chars:JSON.stringify({steps})+"\r",yield_time_ms:350})
+  text(result.output)
+} else {
+  store("panelSession",null)
+  text("Panel unavailable")
+}
 ```
+
+Windows may take several seconds to return the terminal ID. Start this call first and continue independent work during startup. Collect the running cell before the next update. If the first step has already finished, send the current snapshot immediately. If the host does not support interactive commands or declines access, continue normally and mention the limitation once. Never change policies or substitute a different command.
+
+## Keep the list current
+
+Only the coordinating assistant owns the list. Use the same returned terminal session ID for every update to this task, never a shell belonging to another command. Send one compact JSON line followed by a carriage return. The panel binds to the host's thread automatically. Never supply a thread ID or put task data into a shell command.
+
+```js
+const steps = [
+  {step:"Read the brief",status:"completed"},
+  {step:"Check the result",status:"in_progress"}
+]
+const id = load("panelSession")
+if (id) {
+  const result = await tools.write_stdin({session_id:id,chars:JSON.stringify({steps})+"\r",yield_time_ms:350})
+  text(result.output)
+  if (!result.session_id || steps.every(x=>x.status==="completed")) store("panelSession",null)
+}
+```
+
+- Send the full ordered list on each transition, on a wait or block, when requirements change, and after verification. Keep valid checks and reopen invalidated results before continuing. Remove cancelled steps.
+- Use short labels in the user's language. Prefer one to eight steps. Never include secrets, private paths, raw tool output or file contents. Exactly one row is `in_progress`, `waiting` or `blocked` while work remains. Other rows are `pending` or verified `completed`.
+- If a valid running task loses its terminal after a long pause, open one new panel with the current list. Never restart just to clear a task. A rejected frame needs a corrected list. Do not loop on permission errors.
+- Before the final reply send all verified steps as `completed`. The process closes after its short fade. For cancellation or opting out, send an empty list. If ending with unresolved work, report it visibly in chat and clear the temporary panel. Start fresh for the next task.

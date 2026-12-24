@@ -3,7 +3,6 @@ from contextlib import contextmanager, ExitStack
 from ctypes import wintypes as w
 from functools import lru_cache
 import ctypes as c
-from uuid import UUID
 from codex_window import api, integer, pointer, ref, desktop_window
 
 ole = c.WinDLL("ole32")
@@ -71,8 +70,8 @@ def automation():
     success(init(None, 0))
     client = pointer()
     try:
-        cls = UUID("ff48dba4-60ef-4201-aa87-54103eef594e").bytes_le
-        iid = UUID("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee").bytes_le
+        cls = bytes.fromhex("a4db48ffef600142aa8754103eef594e")
+        iid = bytes.fromhex("7de5cb30d0d92a45ab137ac5ac4825ee")
         success(create(cls, None, 1, iid, ref(client)))
         yield client
     finally:

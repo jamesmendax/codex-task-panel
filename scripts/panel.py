@@ -1,19 +1,16 @@
 """Transparent Win32 popup. Only the drawing surface receives updates."""
 import ctypes as c
 from ctypes import wintypes as w
-import queue
-import os
 import threading
 import time
 from contextlib import suppress
 from collections import Counter
 
 from accessibility import automation
-from activity import Activity, FADE, FINISH_HOLD
-from codex_window import api, user, pointer, uint, dword, ref, integer, get_foreground, desktop_window
-from painting import Drawing, PAD, stop as stop_graphics
+from activity import FADE, FINISH_HOLD, window_routes
+from codex_window import api, user, pointer, uint, dword, ref, integer, get_foreground, desktop_window, kernel, handle, boolean, close_handle
 from placement import locate
-from desktop_chat import Lease, chat_view
+
 
 
 class Blend(c.Structure):
@@ -29,8 +26,6 @@ show = api(user, "ShowWindow", integer, pointer, integer)
 destroy_window = api(user, "DestroyWindow", integer, pointer)
 peek = api(user, "PeekMessageW", integer, pointer, pointer, uint, uint, uint)
 dispatch = api(user, "DispatchMessageW", w.LPARAM, pointer)
-visible = api(user, "IsWindowVisible", integer, pointer)
-get_style = api(user, "GetWindowLongW", c.c_long, pointer, integer)
 # WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE and WS_EX_TRANSPARENT.
 STYLE = 0x00080000 | 0x80 | 0x08000000 | 0x20
 
@@ -83,6 +78,7 @@ class Popup:
             self.hwnd = None
 
     def draw(self, place, rows, now, leaving=1.0):
+        from painting import Drawing, PAD
         key = place.thread, place.width, place.maximum, place.scale, place.form, rows
         fresh = key != self.key
         if fresh:
@@ -103,7 +99,7 @@ class Popup:
         x = round(place.center-s.w/2)
         y = round(place.base-s.h+PAD*place.scale)
         if not fresh and self.position == (x, y) and amount == self.alpha and not picture.arrivals:
-            if not picture.active or now-self.last_frame < 1/55:
+            if not picture.active or now-self.last_frame < 1/30:
                 return
         picture.frame(now, now-self.changed)
         origin, extent, local = w.POINT(x,y), w.SIZE(s.w, s.h), w.POINT(0,0)
@@ -120,202 +116,153 @@ class Popup:
         self.frames += 1
 
 
+create_mutex = api(kernel, "CreateMutexW", handle, pointer, boolean, w.LPCWSTR)
+PREFIX = "Local\\LiveTaskProgress.Desktop.1."
+
+
+class Lease:
+    """Kernel objects expire automatically when their only owner disconnects."""
+
+    def __init__(self):
+        self.handle = None
+        self.key = None
+
+    def close(self):
+        if self.handle:
+            close_handle(self.handle)
+        self.handle = self.key = None
+
+    def claim(self, key):
+        if self.handle and self.key == key:
+            return True
+        self.close()
+        c.set_last_error(0)
+        item = create_mutex(None, False, PREFIX + key)
+        if not item:
+            return False
+        if c.get_last_error() == 183:
+            close_handle(item)
+            return False
+        self.handle, self.key = item, key
+        return True
+
+
 class Locator:
-    """UI Automation stays on its own COM thread, away from window messages."""
+    """Keep slow UI Automation calls off the display and input threads."""
 
-    def __init__(self, notify=None):
+    def __init__(self, changed):
+        self.changed = changed
         self.wake = threading.Event()
-        self.notify = notify
-        self.halt = threading.Event()
-        self.request = None
-        self.answer = None
-        self.thread = threading.Thread(target=self.run, name="Composer location", daemon=True)
-        self.thread.start()
+        self.stop = threading.Event()
+        self.request = self.answer = None
+        self.worker = threading.Thread(target=self.run, name="Panel location", daemon=True)
+        self.worker.start()
 
-    def submit(self, request):
-        if request != self.request:
-            # Adding or finishing background work must not blank the foreground list.
-            # Reuse only a still-valid explicit match on the same window and dimensions.
-            previous = self.answer
-            self.request = request
-            if (request and previous and previous[2] and previous[0][0] == request[0]
-                    and previous[2].thread in previous[0][1] and previous[2].thread in request[1]
-                    and time.monotonic()-previous[1] < .85):
-                self.answer = (request, *previous[1:])
-            else:
-                self.answer = None
+    def submit(self, job):
+        if job != self.request:
+            self.answer = None
+            self.request = job
             self.wake.set()
 
     def close(self):
-        self.halt.set()
+        self.stop.set()
         self.wake.set()
-        self.thread.join(.6)
+        self.worker.join(.4)
 
     def run(self):
+        failures = 0
         try:
-            preferred = None
-            last_match = 0.0
             with automation() as client:
-                while not self.halt.is_set():
+                while not self.stop.is_set():
                     self.wake.clear()
                     job = self.request
                     if not job:
                         self.wake.wait(1)
                         continue
-                    window, ids, ambient = job
-                    place, response = None, ()
+                    window, thread = job
+                    place = None
                     if get_foreground() == window[0]:
-                        with suppress(Exception):
-                            if ids:
-                                ordered = ids
-                                if preferred in ids:
-                                    ordered = (preferred,) + tuple(key for key in ids if key != preferred)
-                                place = locate(client, window, ordered)
-                            if not place and (ambient or ids):
-                                place, response = chat_view(client, window, ids, ambient)
-                    now = time.monotonic()
-                    if job == self.request:
-                        if get_foreground() != window[0]:
-                            place, response = None, ()
-                        self.answer = (job, now, place, response)
-                        if place:
-                            preferred = place.thread
-                            last_match = now
-                        if self.notify is not None:
-                            self.notify.set()
-                    # Recheck a changing layout promptly without painting an unverified location.
-                    delay = .16 if place else (.06 if now-last_match < 1.6 else .48)
-                    self.wake.wait(delay)
-        except OSError:
+                        with suppress(OSError, RuntimeError, ValueError, c.ArgumentError):
+                            place = locate(client, window, (thread,))
+                            if (desktop_window(get_foreground()) != window or
+                                    (place and thread not in window_routes())):
+                                place = None
+                    if job != self.request:
+                        continue
+                    previous = self.answer
+                    self.answer = (job, time.monotonic(), place)
+                    if not previous or previous[2] != place:
+                        self.changed.set()
+                    failures = 0 if place else min(6, failures + 1)
+                    self.wake.wait(.30 if place else min(1.2, .15 + failures * .20))
+        except Exception:
+            # A changed accessibility tree must hide the panel, never pin stale geometry.
             self.answer = None
+            self.changed.set()
 
 
-class Controller:
-    """One on-demand renderer per local server. No background service or network listener."""
+class Display:
+    def __init__(self, changed):
+        self.changed = changed
+        self.locator = None
+        self.popup = None
+        self.lease = Lease()
+        self.retry = 0
+        self.last_place = None
 
-    def __init__(self):
-        self.incoming = queue.Queue(maxsize=128)
-        self.wake = threading.Event()
-        self.halt = threading.Event()
-        self.ready = threading.Event()
-        self.worker = None
-        self.error = None
-        self.published = 0
-        self.frame_count = 0
-        self.current = None
-        self.bound = None
-        self.desktop = Lease()
-        self.priority = Lease()
-        self.standby = os.environ.get("LIVE_TASK_DESKTOP") == "1"
-
-    def enable_desktop(self):
-        if self.desktop.claim("ChatGPT"):
-            self.start()
-            return True
-        return False
-
-    def start(self):
-        if self.worker is None or not self.worker.is_alive():
-            self.error = None
-            self.ready.clear()
-            self.worker = threading.Thread(target=self.run, name="Task progress", daemon=True)
-            self.worker.start()
-            if not self.ready.wait(2) or self.error:
-                raise RuntimeError("The local desktop panel could not start")
-
-    def publish(self, value):
-        self.start()
-        self.incoming.put_nowait(value)
-        self.published += 1
-        self.wake.set()
+    def hide(self):
+        if self.popup:
+            self.popup.hide()
+        self.lease.close()
+        self.last_place = None
 
     def close(self):
-        self.halt.set()
-        self.wake.set()
-        if self.worker:
-            self.worker.join(2)
+        self.hide()
+        if self.popup:
+            self.popup.close()
+            from painting import stop
+            stop()
+        if self.locator:
+            self.locator.close()
 
-    def run(self):
-        popup = locator = None
-        try:
-            popup = Popup()
-            locator = Locator(self.wake)
-            self.ready.set()
-            self.loop(popup, locator)
-        except Exception as error:
-            self.error = type(error).__name__ + " " + str(getattr(error, "winerror", ""))
-            self.ready.set()
-        finally:
-            if popup:
-                popup.close()
-            if locator:
-                locator.close()
-            self.bound = self.current = None
-            self.desktop.close()
-            self.priority.close()
-            stop_graphics()
-
-    def loop(self, popup, locator):
-        tasks = {}
-        retry = 0
-        while not self.halt.is_set():
-            self.wake.clear()
-            popup.pump()
-            now = time.monotonic()
-            while True:
-                try:
-                    value = self.incoming.get_nowait()
-                except queue.Empty:
-                    break
-                if not value.rows:
-                    tasks.pop(value.thread, None)
-                else:
-                    if len(tasks) >= 20 and value.thread not in tasks:
-                        tasks.pop(min(tasks, key=lambda k: tasks[k].signal))
-                    current = tasks.get(value.thread)
-                    if current and not current.end and current.update.turn == value.turn:
-                        current.update = value
-                        current.signal = value.when
-                    else:
-                        tasks[value.thread] = Activity(value)
-            for key, task in tuple(tasks.items()):
-                task.observe(now)
-                if task.expired(now):
-                    tasks.pop(key)
-            if self.standby and not self.desktop.handle and now >= retry:
-                self.desktop.claim("ChatGPT")
-                retry = now + 2
-            ambient = bool(self.desktop.handle)
-            window = desktop_window(get_foreground()) if tasks or ambient else None
-            job = (window, tuple(sorted(tasks)), ambient) if window else None
-            locator.submit(job)
-            match = locator.answer
-            place = match[2] if job and match and match[0] == job and now-match[1] < .85 else None
-            task = tasks.get(place.thread) if place else None
-            rows = task.display(now, place.waiting) if task else match[3] if place else ()
-            priority_key = "Active." + str(window[0]) if window else ""
-            if rows and task:
-                if not self.priority.claim(priority_key):
-                    rows = ()
-            else:
-                self.priority.close()
-                if rows and Lease.busy(priority_key):
-                    rows = ()
-            if rows and get_foreground() == window[0]:
-                fading = (task.update.when+FINISH_HOLD-now)/FADE if task and task.update.done else 1
-                popup.draw(place, rows, now, fading)
-                if get_foreground() != window[0]:
-                    popup.hide()
-                    self.priority.close()
-                    self.bound = self.current = None
-                    continue
-                self.bound = place
-                self.current = tuple(tag for _, tag in rows)
-                self.frame_count = popup.frames
-                interval = 1/45 if popup.picture.active or popup.picture.arrivals or fading < 1 or popup.alpha < 255 else .032
-            else:
-                popup.hide()
-                self.priority.close()
-                self.bound = self.current = None
-                interval = .10 if tasks else .25
-            self.wake.wait(interval)
+    def tick(self, task, now):
+        if self.popup:
+            self.popup.pump()
+        window = desktop_window(get_foreground())
+        if not window:
+            if self.locator:
+                self.locator.submit(None)
+            self.hide()
+            return .48
+        if not self.locator or not self.locator.worker.is_alive():
+            self.hide()
+            if now < self.retry:
+                return .50
+            self.locator = Locator(self.changed)
+            self.retry = now + 4
+        job = (window, task.update.thread)
+        self.locator.submit(job)
+        match = self.locator.answer
+        place = match[2] if match and match[0] == job and now - match[1] < .68 else None
+        if not place or place.thread != task.update.thread:
+            self.hide()
+            return .26
+        rows = task.display(now, place.waiting)
+        if not rows or get_foreground() != window[0]:
+            self.hide()
+            return .10
+        if not self.lease.claim("Active." + str(window[0])):
+            self.hide()
+            return .18
+        if not self.popup:
+            self.popup = Popup()
+        ending = (task.update.when + FINISH_HOLD - now) / FADE if task.update.done else 1
+        self.popup.draw(place, rows, now, ending)
+        if get_foreground() != window[0]:
+            self.hide()
+            return .20
+        self.last_place = place
+        image = self.popup.picture
+        if image.arrivals or self.popup.alpha < 255 or ending < 1:
+            return 1 / 30
+        return 1 / 22 if image.active else .075
