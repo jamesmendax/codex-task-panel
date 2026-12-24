@@ -307,7 +307,12 @@ def locate(client, window, thread: str, cfg: dict | None = None) -> Place | None
         + [(30003, 50000), (30003, 50030)]
         + [(30101, r) for r in (cfg.get("right_pane_role") or "complementary", "dialog", "alertdialog", "menu", "listbox", "tooltip")]
     )
-    controls = find_controls(client, hwnd, filters, limit=512, details=True, include_name=True)
+    if mode in ("auto", "rail_only"):
+        # Merge Overview labels and Group containers (50026) into ONE FindAllBuildCache round-trip.
+        label_filters = [(30005, lbl) for lbl in (cfg.get("overview_labels") or DEFAULT_ANCHORS["overview_labels"])]
+        filters.extend(label_filters)
+        filters.append((30003, 50026))
+    controls = find_controls(client, hwnd, filters, limit=768, details=True, include_name=True)
     if any(item[4] in ("dialog", "alertdialog", "menu", "listbox") for item in controls):
         return None
 
@@ -320,10 +325,7 @@ def locate(client, window, thread: str, cfg: dict | None = None) -> Place | None
     editor_box = edits[0] if len(edits) == 1 else None
 
     if mode in ("auto", "rail_only"):
-        # Include right-side Group containers (50026) and exact section labels so Overview card aligns 1:1.
-        label_filters = [(30005, lbl) for lbl in (cfg.get("overview_labels") or DEFAULT_ANCHORS["overview_labels"])]
-        extra = find_controls(client, hwnd, label_filters + [(30003, 50026)], limit=256, details=True, include_name=True)
-        overview_spot = _find_overview_rail(window, thread, controls + extra, scale, cfg)
+        overview_spot = _find_overview_rail(window, thread, controls, scale, cfg)
         if overview_spot:
             return overview_spot
         rail_spot = _find_rail(client, window, thread, editor_box, controls, scale, cfg)

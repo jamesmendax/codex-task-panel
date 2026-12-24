@@ -102,9 +102,13 @@ def clean_tool_hint(tool_name: str, args) -> str:
     return ""
 
 
+_TAIL_CACHE: dict[str, tuple[tuple[int, int, int], dict]] = {}
+_TAIL_CACHE_MAX = 16
+
+
 def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
-    """Read newest update_steps, update_focus, and last tool activity from transcript.jsonl."""
-    result = {
+    """Read newest update_steps, update_focus, and last tool activity from transcript.jsonl (mtime/size cached)."""
+    empty = {
         "steps": (),
         "focus": "",
         "last_tool": "",
@@ -112,18 +116,25 @@ def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
         "last_ts": 0.0,
     }
     if not path or not path.is_file():
-        return result
+        return dict(empty)
     try:
-        size = path.stat().st_size
+        st = path.stat()
+        key = str(path)
+        sig = (st.st_size, st.st_mtime_ns, max_bytes)
+        cached = _TAIL_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return dict(cached[1])
+        size = st.st_size
         start = max(0, size - max_bytes)
         with path.open("rb") as f:
             f.seek(start)
             chunk = f.read(size - start)
         if start > 0:
             chunk = chunk.partition(b"\n")[2]
-        result["last_ts"] = path.stat().st_mtime
+        result = dict(empty)
+        result["last_ts"] = st.st_mtime
     except OSError:
-        return result
+        return dict(empty)
 
     steps = ()
     focus = ""
@@ -172,6 +183,9 @@ def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
     result["focus"] = focus
     result["last_tool"] = last_tool
     result["tool_count"] = tool_count
+    if len(_TAIL_CACHE) >= _TAIL_CACHE_MAX and key not in _TAIL_CACHE:
+        _TAIL_CACHE.pop(next(iter(_TAIL_CACHE)))
+    _TAIL_CACHE[key] = (sig, dict(result))
     return result
 
 

@@ -12,8 +12,25 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from config_paths import OVERLAY_MUTEX, STATE_DIR, SCRIPTS_DIR
+from config_paths import OVERLAY_MUTEX, STATE_DIR, SCRIPTS_DIR, WAKE_EVENT
 from transcript_state import SAFE_TOOL_LABEL, VALID_ID, clean_tool_hint, safe_text
+
+
+def _signal_overlay_wake():
+    """Wake the running overlay immediately via a Win32 auto-reset event (0 ms IPC latency)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes as c
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        h = kernel.OpenEventW(0x0002, False, WAKE_EVENT)  # EVENT_MODIFY_STATE
+        if h:
+            try:
+                kernel.SetEvent(h)
+            finally:
+                kernel.CloseHandle(h)
+    except Exception:
+        pass
 
 
 def _ensure_overlay_running():
@@ -119,6 +136,7 @@ def main() -> int:
         if raw.strip():
             payload = json.loads(raw)
             process_payload(payload)
+            _signal_overlay_wake()
             if payload.get("hookEventName") in ("SessionStart", "PreInvocation", "PostToolUse"):
                 _ensure_overlay_running()
     except Exception:

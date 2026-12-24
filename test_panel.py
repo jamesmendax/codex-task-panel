@@ -42,6 +42,7 @@ class Install(unittest.TestCase):
             AGY_GEMINI_CONFIG=str(self.gemini_cfg),
             AGY_PANEL_DATA=str(self.data_dir),
             AGY_PANEL_AUTOSTART="0",
+            AGY_PANEL_WAKE_EVENT=rf"Local\AntigravityTaskPanel.TestWake.{os.getpid()}",
         )
 
     def run_cli(self, *args, expect_code=0):
@@ -300,6 +301,41 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(panel.should_auto_exit(has_active=False, idle_for=1.0, app_open=True, grace=2.0))
         self.assertTrue(panel.should_auto_exit(has_active=False, idle_for=2.0, app_open=True, grace=2.0))
 
+    def test_transcript_tail_cache_skips_reread_until_changed(self):
+        tf = self.dir / "cached_transcript.jsonl"
+        tf.write_text(json.dumps({"tool_calls": [{"name": "update_focus", "args": {"focus": "初次"}}]}) + "\n", encoding="utf-8")
+        first = ts.parse_transcript_tail(tf)
+        self.assertEqual(first["focus"], "初次")
+        # Mutating cached result copy must not corrupt cache.
+        first["focus"] = "dirty"
+        second = ts.parse_transcript_tail(tf)
+        self.assertEqual(second["focus"], "初次")
+        # Appending a new line with a larger size invalidates cache immediately.
+        with tf.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"tool_calls": [{"name": "update_focus", "args": {"focus": "已更新"}}]}) + "\n")
+        third = ts.parse_transcript_tail(tf)
+        self.assertEqual(third["focus"], "已更新")
+
+    def test_wake_event_signals_overlay_immediately(self):
+        import ctypes as c
+        from unittest.mock import patch
+        ev_name = rf"Local\AntigravityTaskPanel.UnitWake.{os.getpid()}"
+        k = c.WinDLL("kernel32", use_last_error=True)
+        k.CreateEventW.restype = c.c_void_p
+        k.CreateEventW.argtypes = [c.c_void_p, c.c_int, c.c_int, c.c_wchar_p]
+        k.WaitForSingleObject.restype = c.c_uint32
+        k.WaitForSingleObject.argtypes = [c.c_void_p, c.c_uint32]
+        k.CloseHandle.argtypes = [c.c_void_p]
+        h = k.CreateEventW(None, False, False, ev_name)
+        self.assertTrue(h)
+        try:
+            with patch.object(hook_bridge, "WAKE_EVENT", ev_name):
+                hook_bridge._signal_overlay_wake()
+            # WAIT_OBJECT_0 == 0 proves instant wake without waiting for timeout.
+            self.assertEqual(k.WaitForSingleObject(h, 50), 0)
+        finally:
+            k.CloseHandle(h)
+
     def test_multi_conversation_isolation_and_expiry_cleanup(self):
         sd = self.dir / "state"
         sd.mkdir()
@@ -464,6 +500,7 @@ class Display(unittest.TestCase):
                 os.environ,
                 AGY_PANEL_DATA=str(data_dir),
                 AGY_PANEL_MUTEX=rf"Local\AntigravityTaskPanel.Test.{os.getpid()}",
+                AGY_PANEL_WAKE_EVENT=rf"Local\AntigravityTaskPanel.TestWake.{os.getpid()}",
             )
             t0 = time.monotonic()
             res = subprocess.run(

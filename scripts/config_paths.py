@@ -20,6 +20,7 @@ RULES_DIR = GEMINI_CONFIG_DIR / "rules"
 RULE_FILE = RULES_DIR / "live-task-panel.md"
 HOOK_KEY = "antigravity-task-panel"
 OVERLAY_MUTEX = os.environ.get("AGY_PANEL_MUTEX") or r"Local\AntigravityTaskPanel.Overlay.1"
+WAKE_EVENT = os.environ.get("AGY_PANEL_WAKE_EVENT") or r"Local\AntigravityTaskPanel.Wake.1"
 
 FINISH_HOLD = 3.2
 FADE = 0.18

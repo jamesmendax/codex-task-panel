@@ -19,7 +19,7 @@ if str(HERE) not in sys.path:
 
 from accessibility import automation
 from agy_window import api, user, kernel, pointer, uint, dword, integer, ref, boolean, get_foreground, desktop_window, has_antigravity_window, close_handle, is_light_theme
-from config_paths import DATA_DIR, FADE, FINISH_HOLD, IDLE_EXIT_GRACE, OVERLAY_MUTEX
+from config_paths import DATA_DIR, FADE, FINISH_HOLD, IDLE_EXIT_GRACE, OVERLAY_MUTEX, WAKE_EVENT
 from painting import Drawing, PAD, stop as stop_graphics
 from placement import Place, corner_place, load_anchors, locate
 from transcript_state import load_active_snapshot
@@ -39,6 +39,9 @@ destroy_window = api(user, "DestroyWindow", integer, pointer)
 peek = api(user, "PeekMessageW", integer, pointer, pointer, uint, uint, uint)
 dispatch = api(user, "DispatchMessageW", w.LPARAM, pointer)
 create_mutex = api(kernel, "CreateMutexW", pointer, pointer, boolean, w.LPCWSTR)
+create_event = api(kernel, "CreateEventW", pointer, pointer, boolean, boolean, w.LPCWSTR)
+set_event = api(kernel, "SetEvent", boolean, pointer)
+wait_single = api(kernel, "WaitForSingleObject", dword, pointer, dword)
 
 # WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
 EX_STYLE = 0x00080000 | 0x00000080 | 0x08000000 | 0x00000020
@@ -127,10 +130,10 @@ class Popup:
 class Locator:
     """Runs UIA queries on a dedicated COM thread so message pumping stays instant."""
 
-    def __init__(self, notify: threading.Event):
+    def __init__(self, notify_fn):
         self.wake = threading.Event()
         self.halt = threading.Event()
-        self.notify = notify
+        self.notify_fn = notify_fn
         self.request = None
         self.answer = None
         self.thread = threading.Thread(target=self.run, name="AgyTaskLocator", daemon=True)
@@ -163,6 +166,7 @@ class Locator:
     def run(self):
         try:
             misses = 0
+            last_match = 0.0
             with automation() as client:
                 while not self.halt.is_set():
                     self.wake.clear()
@@ -183,6 +187,7 @@ class Locator:
                             self.answer = (job, now, None)
                         elif place is not None:
                             misses = 0
+                            last_match = now
                             self.answer = (job, now, place)
                         else:
                             misses += 1
@@ -190,8 +195,10 @@ class Locator:
                             prev = self.answer
                             if misses >= 2 or not (prev and prev[0] == job and prev[2] is not None and now - prev[1] < 2.5):
                                 self.answer = (job, now, None)
-                        self.notify.set()
-                    self.wake.wait(0.32 if place else 0.45)
+                        self.notify_fn()
+                    # Codex-matched cadence: 160ms steady, 60ms fast re-acquire after drop, 480ms sustained miss.
+                    delay = 0.16 if place else (0.06 if now - last_match < 1.6 else 0.48)
+                    self.wake.wait(delay)
         except OSError:
             self.answer = None
 
@@ -263,7 +270,7 @@ def run_daemon(theme_override: str | None = None) -> int:
             close_handle(mutex)
         return 0  # Already running
 
-    wake = threading.Event()
+    wake_event = create_event(None, False, False, WAKE_EVENT)
     popup = None
     locator = None
     last_cfg_read = 0.0
@@ -272,11 +279,15 @@ def run_daemon(theme_override: str | None = None) -> int:
     app_open = True
     idle_since: float | None = None
     cfg = load_anchors()
+
+    def signal_loop():
+        if wake_event:
+            set_event(wake_event)
+
     try:
         popup = Popup()
-        locator = Locator(wake)
+        locator = Locator(signal_loop)
         while True:
-            wake.clear()
             popup.pump()
             now_wall = time.time()
             now_mono = time.monotonic()
@@ -349,11 +360,14 @@ def run_daemon(theme_override: str | None = None) -> int:
                 if snap.done and snap.done_at is not None:
                     fading = max(0.0, (snap.done_at + FINISH_HOLD - now_wall) / FADE)
                 popup.draw(place, snap.rows, now_mono, fading, light, snap.counter_text)
-                interval = 1 / 45 if (popup.picture.active or popup.picture.arrivals or fading < 1 or popup.alpha < 255) else 0.08
+                interval = 1 / 45 if (popup.picture.active or popup.picture.arrivals or fading < 1 or popup.alpha < 255) else 0.032
             else:
                 popup.hide()
-                interval = 0.25 if snap else 0.35
-            wake.wait(interval)
+                interval = 0.10 if snap else 0.25
+            if wake_event:
+                wait_single(wake_event, max(1, int(interval * 1000)))
+            else:
+                time.sleep(interval)
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
@@ -364,6 +378,8 @@ def run_daemon(theme_override: str | None = None) -> int:
             locator.close()
         if popup:
             popup.close()
+        if wake_event:
+            close_handle(wake_event)
         close_handle(mutex)
         stop_graphics()
 
