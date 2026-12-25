@@ -169,6 +169,35 @@ class Install(unittest.TestCase):
         self.assertNotIn("\u202e", rec["toolHint"])
         self.assertLessEqual(len(rec["toolHint"]), 64)
 
+    def test_chinese_tool_fallback_and_ignores_meta_tools(self):
+        rec = hook_bridge.process_payload(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": CHAT,
+                "toolCall": {"name": "some_future_english_tool", "args": {}},
+            },
+            state_dir=self.data_dir / "state",
+            now=100.0,
+        )
+        self.assertEqual(rec["toolHint"], "执行工具")
+        rec2 = hook_bridge.process_payload(
+            {
+                "hookEventName": "PostToolUse",
+                "conversationId": CHAT,
+                "toolCall": {"name": "update_steps", "args": {}},
+            },
+            state_dir=self.data_dir / "state",
+            now=101.0,
+        )
+        self.assertEqual(rec2["toolHint"], "执行工具")
+        tf = self.dir_unused if hasattr(self, "dir_unused") else (self.data_dir / "t.jsonl")
+        tf.write_text(
+            json.dumps({"tool_calls": [{"name": "brand_new_tool", "args": {}}]}) + "\n",
+            encoding="utf-8",
+        )
+        parsed = ts.parse_transcript_tail(tf)
+        self.assertEqual(parsed["last_tool"], "执行工具")
+
 
 class Lifecycle(unittest.TestCase):
     def setUp(self):
@@ -349,6 +378,118 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(active.conversation_id, CHAT)
         self.assertFalse(expired_file.exists())
 
+    def _make_summaries_db(self, rows, filename="conversation_summaries.db"):
+        import sqlite3
+        db = self.dir / filename
+        con = sqlite3.connect(db)
+        try:
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, "
+                "agent_name TEXT, parent_conversation_id TEXT, status TEXT, not_fully_idle INTEGER)"
+            )
+            con.execute("DELETE FROM conversation_summaries")
+            con.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+            con.commit()
+        finally:
+            con.close()
+        return db
+
+    def test_window_binding_isolates_unrelated_and_new_chats(self):
+        sd = self.dir / "state_bind"
+        sd.mkdir()
+        ann = self.dir / "annotations"
+        ann.mkdir()
+        now = time.time()
+        chat_b = "00000000-0000-4000-8000-000000000003"
+        chat_dup = "00000000-0000-4000-8000-000000000004"
+        (sd / f"{CHAT}.json").write_text(json.dumps({"conversationId": CHAT, "status": "running", "ts": now - 10, "firstSeenTs": now - 50, "toolHint": "读取文件 · a.py"}), encoding="utf-8")
+        (sd / f"{OTHER}.json").write_text(json.dumps({"conversationId": OTHER, "status": "running", "ts": now, "firstSeenTs": now - 40, "toolHint": "执行命令 · b"}), encoding="utf-8")
+        db = self._make_summaries_db([
+            (CHAT, "Alpha Refactor", "Alpha Refactor", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+            (OTHER, "Beta Feature", "Beta Feature", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+        ])
+        # Annotation title overrides DB title when present.
+        (ann / f"{CHAT}.pbtxt").write_text('title:"Alpha Custom Title"  last_user_view_time:{seconds:1}', encoding="utf-8")
+
+        g_alpha = ts.load_active_group(state_dir=sd, now=now, window_title="Alpha Custom Title - proj...", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g_alpha)
+        self.assertEqual(g_alpha.root_id, CHAT)
+        self.assertEqual(len(g_alpha.members), 1)
+
+        # Brand-new or unrelated window NEVER sees Alpha or Beta tasks.
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now, window_title="New Conversation - proj...", db_path=db, annotations_dir=ann))
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now, window_title="Antigravity", db_path=db, annotations_dir=ann))
+
+        # Ambiguous duplicate root titles fail closed.
+        (sd / f"{chat_b}.json").write_text(json.dumps({"conversationId": chat_b, "status": "running", "ts": now, "toolHint": "任务一"}), encoding="utf-8")
+        (sd / f"{chat_dup}.json").write_text(json.dumps({"conversationId": chat_dup, "status": "running", "ts": now, "toolHint": "任务二"}), encoding="utf-8")
+        db_dup = self._make_summaries_db([
+            (chat_b, "Same Title", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+            (chat_dup, "Same Title", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+        ], filename="conversation_summaries_dup.db")
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now, window_title="Same Title - te...", db_path=db_dup, annotations_dir=ann))
+
+        # Truncated Electron title still uniquely matches.
+        self.assertIsNotNone(ts.load_active_group(state_dir=sd, now=now, window_title="Beta Feat...", db_path=db, annotations_dir=ann))
+
+    def test_swarm_grouping_stable_order_and_pinned_switcher(self):
+        sd = self.dir / "state_swarm"
+        sd.mkdir()
+        ann = self.dir / "ann_swarm"
+        ann.mkdir()
+        now = time.time()
+        root = "10000000-0000-4000-8000-000000000001"
+        w1 = "10000000-0000-4000-8000-000000000002"
+        w2 = "10000000-0000-4000-8000-000000000003"
+        w3 = "10000000-0000-4000-8000-000000000004"  # nested helper under w2
+        other = "20000000-0000-4000-8000-000000000099"
+        # Root already stopped (doneAt 60s ago), w1 finished 20s ago, w2 & nested w3 still running!
+        (sd / f"{root}.json").write_text(json.dumps({"conversationId": root, "status": "done", "doneAt": now - 60, "ts": now - 60, "firstSeenTs": now - 100, "toolHint": "主任务"}), encoding="utf-8")
+        (sd / f"{w1}.json").write_text(json.dumps({"conversationId": w1, "status": "done", "doneAt": now - 20, "ts": now - 20, "firstSeenTs": now - 90, "toolHint": "查资料"}), encoding="utf-8")
+        (sd / f"{w2}.json").write_text(json.dumps({"conversationId": w2, "status": "running", "ts": now - 2, "firstSeenTs": now - 80, "toolHint": "改文稿"}), encoding="utf-8")
+        (sd / f"{w3}.json").write_text(json.dumps({"conversationId": w3, "status": "running", "ts": now, "firstSeenTs": now - 70, "toolHint": "做核验"}), encoding="utf-8")
+        (sd / f"{other}.json").write_text(json.dumps({"conversationId": other, "status": "running", "ts": now, "firstSeenTs": now - 60, "toolHint": "别的对话"}), encoding="utf-8")
+        db = self._make_summaries_db([
+            (root, "蜂群示例任务", "", "", "", "CASCADE_RUN_STATUS_IDLE", 1),
+            (w1, "", "", "worker-a", root, "CASCADE_RUN_STATUS_IDLE", 0),
+            (w2, "", "", "worker-b", root, "CASCADE_RUN_STATUS_RUNNING", 1),
+            (w3, "", "", "worker-c", w2, "CASCADE_RUN_STATUS_RUNNING", 1),
+            (other, "无关对话", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+        ])
+
+        g1 = ts.load_active_group(state_dir=sd, now=now, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g1)
+        self.assertEqual([m.label for m in g1.members], ["主控", "worker-a", "worker-b", "worker-c"])
+        self.assertFalse(g1.all_done)
+        self.assertEqual(g1.active_count, 2)
+
+        # Updating w1's ts to be newest must NOT reshuffle the roster order!
+        w1_data = json.loads((sd / f"{w1}.json").read_text(encoding="utf-8"))
+        w1_data["ts"] = now + 5
+        (sd / f"{w1}.json").write_text(json.dumps(w1_data), encoding="utf-8")
+        g2 = ts.load_active_group(state_dir=sd, now=now + 5, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann)
+        self.assertEqual([m.conversation_id for m in g2.members], [root, w1, w2, w3])
+
+        # Pinned selection stays rock-solid; left/right wrap cleanly.
+        self.assertEqual(panel.select_member_index(g2.members, root, 0), 0)
+        self.assertEqual(panel.select_member_index(g2.members, w2, 0), 2)
+        self.assertEqual(panel.select_member_index(g2.members, root, -1), 3)
+        self.assertEqual(panel.select_member_index(g2.members, w3, 1), 0)
+
+        # During final fadeout (all done, one member within FINISH_HOLD), siblings remain browsable (no sudden jump).
+        for cid, done_at in ((w2, now - 10), (w3, now + 4)):
+            rec = json.loads((sd / f"{cid}.json").read_text(encoding="utf-8"))
+            rec["status"] = "done"
+            rec["doneAt"] = done_at
+            rec["ts"] = done_at
+            (sd / f"{cid}.json").write_text(json.dumps(rec), encoding="utf-8")
+        g_fade = ts.load_active_group(state_dir=sd, now=now + 6, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g_fade)
+        self.assertTrue(g_fade.all_done)
+        self.assertEqual(len(g_fade.members), 4)
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now + 10, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann))
+
 
 class Display(unittest.TestCase):
     def tearDown(self):
@@ -491,6 +632,47 @@ class Display(unittest.TestCase):
             self.assertFalse(popup.shown)
         finally:
             popup.close()
+
+        # 1b. Switcher rendering creates non-activating hit zones ONLY when >= 2 members.
+        for form, width, has_zones in (("rail", 327, True), ("rail", 260, True), ("strip", 360, True), ("strip", 220, True), ("strip", 160, False)):
+            d = painting.Drawing(
+                (("步骤一", "completed"), ("步骤二", "running")),
+                width, 240 if form == "rail" else 26, 1.5,
+                form=form, light=False, counter_text="1 / 2",
+                member_label="worker-1", member_pos=(2, 7),
+            )
+            try:
+                if has_zones:
+                    self.assertIsNotNone(d.prev_rect)
+                    self.assertIsNotNone(d.next_rect)
+                    self.assertLess(d.prev_rect[0] + d.prev_rect[2], d.next_rect[0])
+                    self.assertLessEqual(d.next_rect[0] + d.next_rect[2], width)
+                else:
+                    self.assertIsNone(d.prev_rect)
+                    self.assertIsNone(d.next_rect)
+            finally:
+                d.close()
+
+        sw_steps = []
+        sw_popup = panel.Popup(on_step=sw_steps.append)
+        try:
+            place = placement.Place(CHAT, 400, 400, 327, 240, 1.5, "rail", anchor_top=True)
+            rows = (("读取配置", "completed"), ("运行测试", "running"))
+            sw_popup.draw(place, rows, time.monotonic(), leaving=1.0, light=False, counter_text="1 / 2", member_label="主控", member_pos=(1, 7))
+            self.assertIsNotNone(sw_popup.prev_zone)
+            self.assertIsNotNone(sw_popup.next_zone)
+            self.assertTrue(sw_popup.prev_zone.shown)
+            self.assertTrue(sw_popup.next_zone.shown)
+            # ClickZone keeps WS_EX_NOACTIVATE (0x08000000) and omits WS_EX_TRANSPARENT (0x20).
+            z_ex = get_ex(sw_popup.prev_zone.hwnd, -20)
+            self.assertTrue(z_ex & 0x08000000)
+            self.assertFalse(z_ex & 0x00000020)
+            # Main Popup hwnd remains 100% click-through.
+            self.assertTrue(get_ex(sw_popup.hwnd, -20) & 0x00000020)
+            sw_popup.hide()
+            self.assertFalse(sw_popup.prev_zone.shown)
+        finally:
+            sw_popup.close()
 
         # 2. Real panel.py daemon starts with empty temp state and exits cleanly on its own (0 lingering RAM).
         with tempfile.TemporaryDirectory(prefix="agy-daemon-exit-") as td:

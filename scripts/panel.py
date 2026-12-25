@@ -18,15 +18,49 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from accessibility import automation
-from agy_window import api, user, kernel, pointer, uint, dword, integer, ref, boolean, get_foreground, desktop_window, has_antigravity_window, close_handle, is_light_theme
+from agy_window import (
+    api,
+    boolean,
+    close_handle,
+    desktop_window,
+    dword,
+    get_foreground,
+    has_antigravity_window,
+    integer,
+    is_light_theme,
+    kernel,
+    pointer,
+    ref,
+    uint,
+    user,
+    window_title,
+)
 from config_paths import DATA_DIR, FADE, FINISH_HOLD, IDLE_EXIT_GRACE, OVERLAY_MUTEX, WAKE_EVENT
 from painting import Drawing, PAD, stop as stop_graphics
-from placement import Place, corner_place, load_anchors, locate
-from transcript_state import load_active_snapshot
+from placement import Place, load_anchors, locate
+from transcript_state import load_active_group, load_active_snapshot
 
 
 class Blend(c.Structure):
     _fields_ = [(name, c.c_ubyte) for name in ("op", "flags", "alpha", "format")]
+
+
+WNDPROC = c.WINFUNCTYPE(c.c_ssize_t, pointer, uint, w.WPARAM, w.LPARAM)
+
+
+class WndClassW(c.Structure):
+    _fields_ = [
+        ("style", uint),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", integer),
+        ("cbWndExtra", integer),
+        ("hInstance", pointer),
+        ("hIcon", pointer),
+        ("hCursor", pointer),
+        ("hbrBackground", pointer),
+        ("lpszMenuName", w.LPCWSTR),
+        ("lpszClassName", w.LPCWSTR),
+    ]
 
 
 create_window = api(user, "CreateWindowExW", pointer, dword, w.LPCWSTR, w.LPCWSTR, dword,
@@ -34,10 +68,15 @@ create_window = api(user, "CreateWindowExW", pointer, dword, w.LPCWSTR, w.LPCWST
 move = api(user, "SetWindowPos", integer, pointer, pointer, integer, integer, integer, integer, uint)
 update_layered = api(user, "UpdateLayeredWindow", integer, pointer, pointer, pointer, pointer, pointer,
                      pointer, dword, pointer, dword)
+set_layered_attrs = api(user, "SetLayeredWindowAttributes", boolean, pointer, dword, c.c_ubyte, dword)
 show_win = api(user, "ShowWindow", integer, pointer, integer)
 destroy_window = api(user, "DestroyWindow", integer, pointer)
 peek = api(user, "PeekMessageW", integer, pointer, pointer, uint, uint, uint)
 dispatch = api(user, "DispatchMessageW", w.LPARAM, pointer)
+def_wnd_proc = api(user, "DefWindowProcW", c.c_ssize_t, pointer, uint, w.WPARAM, w.LPARAM)
+register_class = api(user, "RegisterClassW", w.ATOM, c.POINTER(WndClassW))
+get_module = api(kernel, "GetModuleHandleW", pointer, w.LPCWSTR)
+load_cursor = api(user, "LoadCursorW", pointer, pointer, pointer)
 create_mutex = api(kernel, "CreateMutexW", pointer, pointer, boolean, w.LPCWSTR)
 create_event = api(kernel, "CreateEventW", pointer, pointer, boolean, boolean, w.LPCWSTR)
 set_event = api(kernel, "SetEvent", boolean, pointer)
@@ -45,6 +84,87 @@ wait_single = api(kernel, "WaitForSingleObject", dword, pointer, dword)
 
 # WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
 EX_STYLE = 0x00080000 | 0x00000080 | 0x08000000 | 0x00000020
+# Tiny switcher hit zones omit WS_EX_TRANSPARENT while keeping WS_EX_NOACTIVATE so clicks never steal focus.
+BTN_EX_STYLE = 0x00080000 | 0x00000080 | 0x08000000
+BTN_CLASS = "AgyTaskPanelClickZone"
+_CLICK_ZONES: dict[int, object] = {}
+_BTN_CLASS_REGISTERED = False
+
+
+def _click_zone_proc(hwnd, msg, wp, lp):
+    if msg == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+        return 3
+    if msg == 0x0084:  # WM_NCHITTEST -> HTCLIENT
+        return 1
+    if msg == 0x0201:  # WM_LBUTTONDOWN
+        return 0
+    if msg == 0x0202:  # WM_LBUTTONUP
+        cb = _CLICK_ZONES.get(int(hwnd or 0))
+        if cb:
+            cb(0)
+        return 0
+    if msg == 0x020A:  # WM_MOUSEWHEEL
+        cb = _CLICK_ZONES.get(int(hwnd or 0))
+        if cb:
+            delta = c.c_short((wp >> 16) & 0xFFFF).value
+            cb(-1 if delta > 0 else 1)
+        return 0
+    return def_wnd_proc(hwnd, msg, wp, lp)
+
+
+_CLICK_WNDPROC = WNDPROC(_click_zone_proc)
+
+
+def _ensure_btn_class():
+    global _BTN_CLASS_REGISTERED
+    if _BTN_CLASS_REGISTERED:
+        return
+    hinst = get_module(None)
+    cursor = load_cursor(None, pointer(32649))  # IDC_HAND
+    wc = WndClassW(0, _CLICK_WNDPROC, 0, 0, hinst, None, cursor, None, None, BTN_CLASS)
+    c.set_last_error(0)
+    atom = register_class(ref(wc))
+    if not atom and c.get_last_error() != 1410:
+        raise c.WinError(c.get_last_error())
+    _BTN_CLASS_REGISTERED = True
+
+
+class ClickZone:
+    """Invisible non-activating Win32 hit target overlaid strictly over a ‹ / › chevron."""
+
+    def __init__(self, callback):
+        _ensure_btn_class()
+        self.callback = callback
+        self.hwnd = create_window(BTN_EX_STYLE, BTN_CLASS, "", 0x80000000, 0, 0, 1, 1, None, None, get_module(None), None)
+        if not self.hwnd:
+            raise c.WinError(c.get_last_error())
+        # alpha=1 is visually invisible (0.39%) yet hit-testable by DWM (alpha=0 passes clicks through).
+        set_layered_attrs(self.hwnd, 0, 1, 2)
+        _CLICK_ZONES[int(self.hwnd)] = callback
+        self.shown = False
+        self.rect = None
+
+    def place(self, x: int, y: int, width: int, height: int):
+        rect = (x, y, width, height)
+        if self.shown and self.rect == rect:
+            return
+        move(self.hwnd, pointer(-1), x, y, max(1, width), max(1, height), 0x0010 | 0x0040 | 0x0200)
+        self.shown = True
+        self.rect = rect
+
+    def hide(self):
+        if self.shown:
+            show_win(self.hwnd, 0)
+            self.shown = False
+            self.rect = None
+
+    def close(self):
+        if self.hwnd:
+            _CLICK_ZONES.pop(int(self.hwnd), None)
+            destroy_window(self.hwnd)
+            self.hwnd = None
+            self.shown = False
+            self.rect = None
 
 
 def newly_completed(former, rows):
@@ -63,7 +183,7 @@ def newly_completed(former, rows):
 
 
 class Popup:
-    def __init__(self):
+    def __init__(self, on_step=None):
         self.hwnd = create_window(EX_STYLE, "Static", "", 0x80000000, 0, 0, 1, 1, None, None, None, None)
         if not self.hwnd:
             raise c.WinError(c.get_last_error())
@@ -72,12 +192,35 @@ class Popup:
         self.message = w.MSG()
         self.birth = self.changed = self.last_frame = 0.0
         self.alpha = 0
+        self.on_step = on_step
+        self.prev_zone: ClickZone | None = None
+        self.next_zone: ClickZone | None = None
+
+    def _sync_zones(self, x: int, y: int, scale: float, pic: Drawing):
+        if not self.on_step or not pic.prev_rect or not pic.next_rect:
+            if self.prev_zone:
+                self.prev_zone.hide()
+            if self.next_zone:
+                self.next_zone.hide()
+            return
+        if self.prev_zone is None:
+            self.prev_zone = ClickZone(lambda wheel: self.on_step(wheel if wheel else -1))
+        if self.next_zone is None:
+            self.next_zone = ClickZone(lambda wheel: self.on_step(wheel if wheel else 1))
+        px, py, pw, ph = pic.prev_rect
+        nx, ny, nw, nh = pic.next_rect
+        self.prev_zone.place(round(x + px * scale), round(y + py * scale), max(1, round(pw * scale)), max(1, round(ph * scale)))
+        self.next_zone.place(round(x + nx * scale), round(y + ny * scale), max(1, round(nw * scale)), max(1, round(nh * scale)))
 
     def pump(self):
         while peek(ref(self.message), None, 0, 0, 1):
             dispatch(ref(self.message))
 
     def hide(self):
+        if self.prev_zone:
+            self.prev_zone.hide()
+        if self.next_zone:
+            self.next_zone.hide()
         if self.shown:
             show_win(self.hwnd, 0)
         self.shown = False
@@ -88,17 +231,33 @@ class Popup:
 
     def close(self):
         self.hide()
+        if self.prev_zone:
+            self.prev_zone.close()
+            self.prev_zone = None
+        if self.next_zone:
+            self.next_zone.close()
+            self.next_zone = None
         if self.hwnd:
             destroy_window(self.hwnd)
             self.hwnd = None
 
-    def draw(self, place: Place, rows, now: float, leaving: float = 1.0, light: bool = False, counter_text: str | None = None):
-        key = (place.thread, place.width, place.maximum, place.scale, place.form, light, counter_text, rows)
+    def draw(
+        self,
+        place: Place,
+        rows,
+        now: float,
+        leaving: float = 1.0,
+        light: bool = False,
+        counter_text: str | None = None,
+        member_label: str | None = None,
+        member_pos: tuple[int, int] | None = None,
+    ):
+        key = (place.thread, place.width, place.maximum, place.scale, place.form, light, counter_text, member_label, member_pos, rows)
         fresh = key != self.key
         if fresh:
             former = self.key[-1] if self.key and self.key[0] == place.thread else ()
             arrived = newly_completed(former, rows)
-            new_image = Drawing(rows, place.width, place.maximum, place.scale, arrived, place.form, light, counter_text)
+            new_image = Drawing(rows, place.width, place.maximum, place.scale, arrived, place.form, light, counter_text, member_label, member_pos)
             if self.picture:
                 self.picture.close()
             self.picture = new_image
@@ -124,6 +283,7 @@ class Popup:
             if not move(self.hwnd, pointer(-1), 0, 0, 0, 0, 0x0010 | 0x0040 | 0x0200 | 3):
                 raise c.WinError(c.get_last_error())
             self.shown = True
+        self._sync_zones(x, y, place.scale, pic)
         self.alpha, self.position, self.last_frame = amount, (x, y), now
 
 
@@ -143,7 +303,6 @@ class Locator:
         if job != self.request:
             prev = self.answer
             self.request = job
-            # Keep the last valid anchor when only the conversation ID changes on the exact same window & geometry.
             if (
                 job is not None
                 and prev is not None
@@ -191,12 +350,10 @@ class Locator:
                             self.answer = (job, now, place)
                         else:
                             misses += 1
-                            # Tolerate one transient UIA hiccup on the same window to avoid flickering.
                             prev = self.answer
                             if misses >= 2 or not (prev and prev[0] == job and prev[2] is not None and now - prev[1] < 2.5):
                                 self.answer = (job, now, None)
                         self.notify_fn()
-                    # Codex-matched cadence: 160ms steady, 60ms fast re-acquire after drop, 480ms sustained miss.
                     delay = 0.16 if place else (0.06 if now - last_match < 1.6 else 0.48)
                     self.wake.wait(delay)
         except OSError:
@@ -212,14 +369,14 @@ def resolve_light(theme_opt: str) -> bool:
 
 
 def run_demo(theme_opt: str = "auto") -> int:
-    """Render a 6-second floating card + compact pill demo on the current desktop."""
+    """Render a 6-second floating card demo with swarm switcher preview on the current desktop."""
     popup = Popup()
     try:
         light = resolve_light(theme_opt)
         user_w = user.GetSystemMetrics(0) or 1920
         user_h = user.GetSystemMetrics(1) or 1080
         scale = 1.25
-        card_place = Place("demo", user_w - 220, user_h - 110, 290, 240, scale, "rail")
+        card_place = Place("demo", user_w - 220, user_h - 110, 300, 240, scale, "rail")
         stages = [
             (0.0, (("读取仓库说明与脚本", "completed"), ("解析 Hook 事件", "completed"), ("运行单元测试", "running"), ("输出交付总结", "pending"))),
             (2.0, (("读取仓库说明与脚本", "completed"), ("解析 Hook 事件", "completed"), ("运行单元测试", "completed"), ("输出交付总结", "running"))),
@@ -236,7 +393,7 @@ def run_demo(theme_opt: str = "auto") -> int:
                 if elapsed >= mark:
                     rows = r
             fading = max(0.0, (6.2 - elapsed) / FADE) if elapsed > 6.02 else 1.0
-            popup.draw(card_place, rows, time.monotonic(), fading, light)
+            popup.draw(card_place, rows, time.monotonic(), fading, light, member_label="主控", member_pos=(1, 3))
             time.sleep(1 / 45)
     finally:
         popup.close()
@@ -262,13 +419,28 @@ def should_auto_exit(has_active: bool, idle_for: float, app_open: bool, grace: f
     return (not has_active) and (idle_for >= grace)
 
 
+def select_member_index(members, pinned_id: str | None, step_delta: int = 0) -> int:
+    """Resolve the pinned swarm member deterministically (defaults to coordinator index 0, never jumps on pings)."""
+    if not members:
+        return 0
+    idx = 0
+    if pinned_id:
+        for i, m in enumerate(members):
+            if m.conversation_id == pinned_id:
+                idx = i
+                break
+    if step_delta and len(members) >= 2:
+        idx = (idx + step_delta) % len(members)
+    return idx
+
+
 def run_daemon(theme_override: str | None = None) -> int:
     c.set_last_error(0)
     mutex = create_mutex(None, False, OVERLAY_MUTEX)
     if not mutex or c.get_last_error() == 183:
         if mutex:
             close_handle(mutex)
-        return 0  # Already running
+        return 0
 
     wake_event = create_event(None, False, False, WAKE_EVENT)
     popup = None
@@ -278,14 +450,20 @@ def run_daemon(theme_override: str | None = None) -> int:
     last_diag_key = None
     app_open = True
     idle_since: float | None = None
+    pinned: dict[str, str] = {}
+    pending_step = [0]
     cfg = load_anchors()
 
     def signal_loop():
         if wake_event:
             set_event(wake_event)
 
+    def on_step(delta: int):
+        pending_step[0] += delta
+        signal_loop()
+
     try:
-        popup = Popup()
+        popup = Popup(on_step=on_step)
         locator = Locator(signal_loop)
         while True:
             popup.pump()
@@ -297,9 +475,12 @@ def run_daemon(theme_override: str | None = None) -> int:
             theme_opt = theme_override or cfg.get("theme", "auto")
             light = resolve_light(theme_opt)
 
-            snap = load_active_snapshot(now=now_wall)
             fg = get_foreground()
-            window = desktop_window(fg) if snap else None
+            window = desktop_window(fg)
+            win_title = window_title(fg) if window else ""
+            # Strict Codex-grade per-window binding: never display another chat's tasks on this window.
+            group = load_active_group(now=now_wall, window_title=win_title) if window else None
+            any_active = (group is not None) or (load_active_group(now=now_wall, window_title=None) is not None)
 
             if window is not None:
                 app_open = True
@@ -308,35 +489,56 @@ def run_daemon(theme_override: str | None = None) -> int:
                 app_open = has_antigravity_window()
                 last_app_check = now_mono
 
-            if snap is not None:
+            if any_active:
                 idle_since = None
             elif idle_since is None:
                 idle_since = now_mono
 
             idle_for = 0.0 if idle_since is None else (now_mono - idle_since)
-            if should_auto_exit(snap is not None, idle_for, app_open):
+            if should_auto_exit(any_active, idle_for, app_open):
                 _write_status({
                     "pid": os.getpid(),
                     "event": "auto_exit",
                     "app_open": app_open,
-                    "has_snap": snap is not None,
+                    "has_snap": any_active,
                     "idle_for": round(idle_for, 2),
                     "fg": fg,
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 })
                 return 0
 
-            job = (window, snap.conversation_id, cfg) if (window and snap) else None
+            member = None
+            member_idx = 0
+            member_pos = None
+            if group and group.members:
+                delta = pending_step[0]
+                pending_step[0] = 0
+                member_idx = select_member_index(group.members, pinned.get(group.root_id, group.root_id), delta)
+                member = group.members[member_idx]
+                pinned[group.root_id] = member.conversation_id
+                if len(group.members) >= 2:
+                    member_pos = (member_idx + 1, len(group.members))
+            else:
+                pending_step[0] = 0
+
+            snap = member.snapshot if member else None
+            # Anchor Locator to group.root_id so cycling swarm members never triggers a UIA rescan.
+            job = (window, group.root_id, cfg) if (window and group and snap) else None
             locator.submit(job)
             match = locator.answer
             place = match[2] if (job and match and match[0] == job and now_mono - match[1] < 2.5) else None
 
             diag_key = (
-                bool(snap),
+                bool(group),
+                group.root_id if group else None,
+                len(group.members) if group else 0,
+                member.conversation_id if member else None,
+                member.label if member else None,
                 snap.source if snap else "",
-                snap.done if snap else False,
+                group.all_done if group else False,
                 len(snap.rows) if snap else 0,
                 fg,
+                win_title[:64],
                 bool(window),
                 (place.center, place.base, place.width, place.form, place.anchor_top) if place else None,
                 app_open,
@@ -347,23 +549,39 @@ def run_daemon(theme_override: str | None = None) -> int:
                     "pid": os.getpid(),
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "fg": fg,
+                    "win_title": win_title[:64],
                     "window": list(window) if window else None,
+                    "win_matched": bool(group),
                     "app_open": app_open,
+                    "group_root": group.root_id if group else None,
+                    "group_count": len(group.members) if group else 0,
+                    "selected_member": member.conversation_id if member else None,
+                    "selected_label": member.label if member else None,
                     "snap_source": snap.source if snap else None,
                     "snap_done": snap.done if snap else None,
                     "snap_rows": [list(r) for r in snap.rows[:4]] if snap else [],
-                    "place": list(diag_key[6]) if diag_key[6] else None,
+                    "place": list(diag_key[11]) if diag_key[11] else None,
                 })
 
-            if snap and window and place and get_foreground() == window[0]:
+            if group and member and snap and window and place and get_foreground() == window[0]:
                 fading = 1.0
-                if snap.done and snap.done_at is not None:
-                    fading = max(0.0, (snap.done_at + FINISH_HOLD - now_wall) / FADE)
-                popup.draw(place, snap.rows, now_mono, fading, light, snap.counter_text)
+                if group.all_done and group.latest_done_at is not None:
+                    fading = max(0.0, (group.latest_done_at + FINISH_HOLD - now_wall) / FADE)
+                draw_place = Place(member.conversation_id, place.center, place.base, place.width, place.maximum, place.scale, place.form, place.anchor_top)
+                popup.draw(
+                    draw_place,
+                    snap.rows,
+                    now_mono,
+                    fading,
+                    light,
+                    snap.counter_text,
+                    member_label=member.label if member_pos else None,
+                    member_pos=member_pos,
+                )
                 interval = 1 / 45 if (popup.picture.active or popup.picture.arrivals or fading < 1 or popup.alpha < 255) else 0.032
             else:
                 popup.hide()
-                interval = 0.10 if snap else 0.25
+                interval = 0.10 if any_active else 0.25
             if wake_event:
                 wait_single(wake_event, max(1, int(interval * 1000)))
             else:

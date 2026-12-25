@@ -16,6 +16,18 @@ from config_paths import OVERLAY_MUTEX, STATE_DIR, SCRIPTS_DIR, WAKE_EVENT
 from transcript_state import SAFE_TOOL_LABEL, VALID_ID, clean_tool_hint, safe_text
 
 
+def _cleanup_stale_tmp(state_dir: Path, now: float):
+    try:
+        for tmp in state_dir.glob(".*.tmp"):
+            try:
+                if now - tmp.stat().st_mtime > 60.0:
+                    tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _signal_overlay_wake():
     """Wake the running overlay immediately via a Win32 auto-reset event (0 ms IPC latency)."""
     if os.name != "nt":
@@ -99,8 +111,8 @@ def process_payload(payload: dict, state_dir: Path = STATE_DIR, now: float | Non
         err = payload.get("error")
         status = "error" if err else "running"
         done_at = None
-        if tname:
-            base = SAFE_TOOL_LABEL.get(tname, safe_text(tname, 28))
+        if tname and tname not in ("update_steps", "update_focus"):
+            base = SAFE_TOOL_LABEL.get(tname, "执行工具")
             hint = clean_tool_hint(tname, tc.get("args") or {})
             tool_hint = f"{base} · {hint}" if hint else base
     elif event == "PostInvocation":
@@ -115,18 +127,28 @@ def process_payload(payload: dict, state_dir: Path = STATE_DIR, now: float | Non
             status = "done"
             done_at = now
 
+    first_seen = float(existing.get("firstSeenTs") or now)
     record = {
         "conversationId": cid,
         "event": event,
         "ts": now,
+        "firstSeenTs": first_seen,
         "status": status,
         "doneAt": done_at,
         "transcriptPath": transcript_path or existing.get("transcriptPath") or "",
         "toolHint": tool_hint,
     }
-    tmp = state_dir / f".{cid}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, target)
+    tmp = state_dir / f".{cid}.{os.getpid()}.{time.monotonic_ns() & 0xFFFFF}.tmp"
+    try:
+        tmp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    _cleanup_stale_tmp(state_dir, now)
     return record
 
 

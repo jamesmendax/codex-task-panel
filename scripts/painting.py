@@ -52,6 +52,7 @@ DARK = {
     "ring_fg": 0xFFEBEBEB,
     "done": 0xFF9E9E9E,
     "warning": 0xFFE9AE73,
+    "btn_bg": 0xFF282828,
 }
 LIGHT = {
     "paper": 0xFFF8F7F4,
@@ -62,6 +63,7 @@ LIGHT = {
     "ring_fg": 0xFF202020,
     "done": 0xFF70706C,
     "warning": 0xFFC26A1B,
+    "btn_bg": 0xFFECEAE4,
 }
 PAD = 0
 
@@ -319,8 +321,26 @@ def layout(rows, width: float, maximum: float, scale: float):
         probe.close()
 
 
+def _draw_chevron(s: Surface, cx: float, cy: float, direction: int, color: int, size: float = 3.2):
+    dx = size * 0.72 * direction
+    s.line(cx - dx, cy - size, cx + dx, cy, color, 1.35)
+    s.line(cx + dx, cy, cx - dx, cy + size, color, 1.35)
+
+
 class Drawing:
-    def __init__(self, rows, width: float, maximum: float, scale: float, changed=(), form: str = "rail", light: bool = False, counter_text: str | None = None):
+    def __init__(
+        self,
+        rows,
+        width: float,
+        maximum: float,
+        scale: float,
+        changed=(),
+        form: str = "rail",
+        light: bool = False,
+        counter_text: str | None = None,
+        member_label: str | None = None,
+        member_pos: tuple[int, int] | None = None,
+    ):
         self.pal = LIGHT if light else DARK
         pal = self.pal
         compact = form == "strip"
@@ -338,6 +358,9 @@ class Drawing:
         self.surface = s = Surface(math.ceil(width * scale), math.ceil(height * scale), scale)
         self.active = None
         self.arrivals = []
+        self.prev_rect = None
+        self.next_rect = None
+        has_switcher = bool(member_pos and member_pos[1] >= 2)
         try:
             count = sum(1 for _, tag in rows if tag == "completed")
             ratio = counter_text if counter_text is not None else f"{count} / {len(rows)}"
@@ -347,12 +370,32 @@ class Drawing:
             text_x = x + 13.0
             ratio_x = width - 10
             if not compact:
-                ratio_w = math.ceil(s.measure(ratio, 12.0)) + 2
-                ratio_x = width - 12 - ratio_w
-                title_raw = "任务进度" if not partial else f"步骤 {items[0][0] + 1}–{items[-1][0] + 1}"
-                title = truncate_to_width(s, title_raw, max(0, ratio_x - 22), 12.8)
-                s.text(title, 12, 5.0, max(0, ratio_x - 22), 24, pal["muted"], 12.8)
-                s.text(ratio, ratio_x, 5.5, ratio_w, 23, pal["muted"], 12.0)
+                if has_switcher:
+                    pos_idx, pos_total = member_pos
+                    pos_txt = f"{pos_idx}/{pos_total}"
+                    btn_w, btn_h, btn_y = 18.0, 20.0, 6.5
+                    pos_w = math.ceil(s.measure(pos_txt, 11.2)) + 2
+                    next_x = width - 10.0 - btn_w
+                    pos_x = next_x - pos_w - 1.0
+                    prev_x = pos_x - btn_w - 1.0
+                    s.rounded(prev_x - 2.0, btn_y, (next_x + btn_w) - prev_x + 4.0, btn_h, 6.0, pal["btn_bg"])
+                    _draw_chevron(s, prev_x + btn_w / 2.0, btn_y + btn_h / 2.0, -1, pal["muted"], 3.1)
+                    s.text(pos_txt, pos_x, btn_y, pos_w + 2, btn_h, pal["bright"], 11.2)
+                    _draw_chevron(s, next_x + btn_w / 2.0, btn_y + btn_h / 2.0, 1, pal["muted"], 3.1)
+                    self.prev_rect = (prev_x - 2.0, btn_y, btn_w + 2.0, btn_h)
+                    self.next_rect = (next_x, btn_y, btn_w + 2.0, btn_h)
+                    who = member_label or "任务进度"
+                    head_raw = f"{who} · {ratio}"
+                    max_title_w = max(0, prev_x - 22.0)
+                    head_txt = truncate_to_width(s, head_raw, max_title_w, 12.2)
+                    s.text(head_txt, 12, 5.0, max_title_w + 2, 24, pal["muted"], 12.2)
+                else:
+                    ratio_w = math.ceil(s.measure(ratio, 12.0)) + 2
+                    ratio_x = width - 12 - ratio_w
+                    title_raw = "任务进度" if not partial else f"步骤 {items[0][0] + 1}–{items[-1][0] + 1}"
+                    title = truncate_to_width(s, title_raw, max(0, ratio_x - 22), 12.8)
+                    s.text(title, 12, 5.0, max(0, ratio_x - 22), 24, pal["muted"], 12.8)
+                    s.text(ratio, ratio_x, 5.5, ratio_w, 23, pal["muted"], 12.0)
                 text_w = max(0, width - text_x - 14)
             elif width < 116:
                 compact_ratio = ratio.replace(" ", "")
@@ -363,6 +406,25 @@ class Drawing:
                 else:
                     x = width / 2
                 text_w = 0
+            elif has_switcher and width >= 210:
+                pos_idx, pos_total = member_pos
+                pos_txt = f"{pos_idx}/{pos_total}"
+                btn_w, btn_h, btn_y = 14.0, 20.0, 3.0
+                pos_w = math.ceil(s.measure(pos_txt, 10.8)) + 2
+                next_x = width - 6.0 - btn_w
+                pos_x = next_x - pos_w
+                prev_x = pos_x - btn_w
+                _draw_chevron(s, prev_x + btn_w / 2.0, height / 2.0, -1, pal["muted"], 2.7)
+                s.text(pos_txt, pos_x, 0, pos_w + 2, height, pal["bright"], 10.8)
+                _draw_chevron(s, next_x + btn_w / 2.0, height / 2.0, 1, pal["muted"], 2.7)
+                div_x = prev_x - 4.0
+                s.line(div_x, 7.0, div_x, height - 7.0, pal["edge"], 1.0)
+                self.prev_rect = (prev_x - 1.0, btn_y, btn_w + 1.0, btn_h)
+                self.next_rect = (next_x, btn_y, btn_w + 2.0, btn_h)
+                ratio_w = math.ceil(s.measure(ratio, 11.2)) + 3
+                ratio_x = div_x - 6.0 - ratio_w
+                s.text(ratio, ratio_x, 0, ratio_w, height, pal["muted"], 11.2)
+                text_w = max(0, ratio_x - text_x - 10)
             else:
                 ratio_w = math.ceil(s.measure(ratio, 11.5)) + 4
                 ratio_x = width - 11 - ratio_w

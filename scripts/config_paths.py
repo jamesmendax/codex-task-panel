@@ -15,6 +15,9 @@ ANCHORS_FILE = DATA_DIR / "anchors.json"
 PROBE_REPORT = DATA_DIR / "probe_report.json"
 
 GEMINI_CONFIG_DIR = Path(os.environ.get("AGY_GEMINI_CONFIG") or (Path.home() / ".gemini" / "config"))
+AGY_HOME = Path(os.environ.get("AGY_HOME") or (Path.home() / ".gemini" / "antigravity"))
+SUMMARIES_DB = AGY_HOME / "conversation_summaries.db"
+ANNOTATIONS_DIR = AGY_HOME / "annotations"
 HOOKS_JSON = GEMINI_CONFIG_DIR / "hooks.json"
 RULES_DIR = GEMINI_CONFIG_DIR / "rules"
 RULE_FILE = RULES_DIR / "live-task-panel.md"

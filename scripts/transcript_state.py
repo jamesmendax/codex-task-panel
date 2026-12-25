@@ -1,4 +1,4 @@
-"""Parse Antigravity hooks state and transcript.jsonl into compact task progress rows."""
+"""Parse Antigravity hooks state, transcript.jsonl, and local metadata DB into window-bound task groups."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -6,12 +6,14 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 import unicodedata
 
-from config_paths import EXPIRE, FINISH_HOLD, STALE, STATE_DIR
+from config_paths import ANNOTATIONS_DIR, EXPIRE, FINISH_HOLD, STALE, STATE_DIR, SUMMARIES_DB
 
 VALID_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+ANNOTATION_TITLE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
 STEP_MAP = {
     "pending": "pending",
     "in_progress": "running",
@@ -35,6 +37,15 @@ SAFE_TOOL_LABEL = {
     "search_marketplace": "检索市场插件",
     "manage_task": "管理后台任务",
     "manage_subagents": "管理子代理",
+    "list_plugin_accounts": "查看插件账号",
+    "ask_question": "等待用户确认",
+    "send_message": "发送协作消息",
+    "run_workflow": "执行工作流",
+    "schedule": "设置定时任务",
+    "define_subagent": "定义子代理",
+    "swarm": "多代理协作",
+    "update_steps": "更新任务清单",
+    "update_focus": "更新当前焦点",
 }
 
 
@@ -103,7 +114,7 @@ def clean_tool_hint(tool_name: str, args) -> str:
 
 
 _TAIL_CACHE: dict[str, tuple[tuple[int, int, int], dict]] = {}
-_TAIL_CACHE_MAX = 16
+_TAIL_CACHE_MAX = 32
 
 
 def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
@@ -176,7 +187,7 @@ def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
                     focus = parsed_focus
             elif name:
                 tool_count += 1
-                base = SAFE_TOOL_LABEL.get(name, safe_text(name, 28))
+                base = SAFE_TOOL_LABEL.get(name, "执行工具")
                 hint = clean_tool_hint(name, args)
                 last_tool = f"{base} · {hint}" if hint else base
     result["steps"] = steps
@@ -187,6 +198,204 @@ def parse_transcript_tail(path: Path, max_bytes: int = 1048576) -> dict:
         _TAIL_CACHE.pop(next(iter(_TAIL_CACHE)))
     _TAIL_CACHE[key] = (sig, dict(result))
     return result
+
+
+@dataclass(frozen=True)
+class ConversationMeta:
+    conversation_id: str
+    title: str = ""
+    agent_name: str = ""
+    parent_id: str = ""
+    running: bool = False
+    not_fully_idle: bool = False
+
+
+_ANN_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
+_META_CACHE: dict[str, tuple[tuple, dict[str, ConversationMeta]]] = {}
+
+
+def _read_annotation_title(cid: str, annotations_dir: Path) -> str:
+    if not annotations_dir or not annotations_dir.is_dir():
+        return ""
+    pb = annotations_dir / f"{cid}.pbtxt"
+    if not pb.is_file():
+        return ""
+    try:
+        st = pb.stat()
+        key = str(pb)
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = _ANN_CACHE.get(key)
+        if cached and cached[0] == sig:
+            return cached[1]
+        raw = pb.read_text(encoding="utf-8", errors="replace")
+        m = ANNOTATION_TITLE.search(raw)
+        title = ""
+        if m:
+            try:
+                title = safe_text(json.loads(f'"{m.group(1)}"'), 96)
+            except ValueError:
+                title = safe_text(m.group(1), 96)
+        if len(_ANN_CACHE) > 256:
+            _ANN_CACHE.clear()
+        _ANN_CACHE[key] = (sig, title)
+        return title
+    except OSError:
+        return ""
+
+
+def load_conversation_index(
+    db_path: Path = SUMMARIES_DB,
+    annotations_dir: Path = ANNOTATIONS_DIR,
+    cids: tuple[str, ...] | None = None,
+) -> dict[str, ConversationMeta]:
+    """Read-only lookup of conversation title, parent_id, and swarm agent_name (never message bodies)."""
+    if not db_path or not db_path.is_file():
+        return {}
+    wal = db_path.with_name(db_path.name + "-wal")
+    try:
+        st = db_path.stat()
+        wst = wal.stat() if wal.is_file() else None
+        sig = (st.st_mtime_ns, st.st_size, wst.st_mtime_ns if wst else 0, wst.st_size if wst else 0, tuple(sorted(cids)) if cids else None)
+    except OSError:
+        return {}
+
+    key = str(db_path)
+    cached = _META_CACHE.get(key)
+    if cached and cached[0] == sig:
+        return cached[1]
+
+    out: dict[str, ConversationMeta] = {}
+    con = None
+    try:
+        # Omit immutable=1 so fresh WAL commits remain visible.
+        con = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.08)
+        con.execute("PRAGMA query_only=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
+        present = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")}
+        if not {"conversation_id", "title", "parent_conversation_id"}.issubset(present):
+            return {}
+        sel = [
+            c if c in present else f"'' AS {c}"
+            for c in ("conversation_id", "title", "preview", "agent_name", "parent_conversation_id", "status", "not_fully_idle")
+        ]
+        sql = f"SELECT {', '.join(sel)} FROM conversation_summaries"
+        params: tuple = ()
+        if cids:
+            valid = [cid for cid in cids if VALID_ID.fullmatch(cid)]
+            if valid:
+                # Include potential ancestors via parent lookup loop below.
+                ph = ",".join("?" * len(valid))
+                sql += f" WHERE conversation_id IN ({ph})"
+                params = tuple(valid)
+        rows = con.execute(sql, params).fetchall()
+        parents_needed: set[str] = set()
+        for cid_raw, title, preview, agent_name, parent_id, status, not_idle in rows:
+            cid = str(cid_raw or "").lower()
+            if not VALID_ID.fullmatch(cid):
+                continue
+            pid = str(parent_id or "").lower()
+            if pid and not VALID_ID.fullmatch(pid):
+                pid = ""
+            if pid:
+                parents_needed.add(pid)
+            ann_title = _read_annotation_title(cid, annotations_dir) if not pid else ""
+            best_title = ann_title or safe_text(title or "", 96) or safe_text(preview or "", 96)
+            out[cid] = ConversationMeta(
+                conversation_id=cid,
+                title=best_title,
+                agent_name=safe_text(agent_name or "", 32),
+                parent_id=pid,
+                running=("RUNNING" in str(status or "").upper()),
+                not_fully_idle=bool(not_idle),
+            )
+        # Follow parent chain for nested subagents (bounded depth 8, cycle-safe).
+        for _ in range(8):
+            missing = [p for p in parents_needed if p not in out and VALID_ID.fullmatch(p)]
+            if not missing:
+                break
+            ph = ",".join("?" * len(missing))
+            more = con.execute(
+                f"SELECT {', '.join(sel)} FROM conversation_summaries WHERE conversation_id IN ({ph})",
+                tuple(missing),
+            ).fetchall()
+            parents_needed = set()
+            if not more:
+                break
+            for cid_raw, title, preview, agent_name, parent_id, status, not_idle in more:
+                cid = str(cid_raw or "").lower()
+                if not VALID_ID.fullmatch(cid):
+                    continue
+                pid = str(parent_id or "").lower()
+                if pid and not VALID_ID.fullmatch(pid):
+                    pid = ""
+                if pid:
+                    parents_needed.add(pid)
+                ann_title = _read_annotation_title(cid, annotations_dir) if not pid else ""
+                best_title = ann_title or safe_text(title or "", 96) or safe_text(preview or "", 96)
+                out[cid] = ConversationMeta(
+                    conversation_id=cid,
+                    title=best_title,
+                    agent_name=safe_text(agent_name or "", 32),
+                    parent_id=pid,
+                    running=("RUNNING" in str(status or "").upper()),
+                    not_fully_idle=bool(not_idle),
+                )
+        # Also consult conversation_parents table if present.
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_parents'").fetchone():
+            for cid_raw, pid_raw in con.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
+                cid = str(cid_raw or "").lower()
+                pid = str(pid_raw or "").lower()
+                if cid in out and not out[cid].parent_id and VALID_ID.fullmatch(pid):
+                    m = out[cid]
+                    out[cid] = ConversationMeta(m.conversation_id, m.title, m.agent_name, pid, m.running, m.not_fully_idle)
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+    finally:
+        if con is not None:
+            con.close()
+
+    if len(_META_CACHE) > 8:
+        _META_CACHE.clear()
+    _META_CACHE[key] = (sig, out)
+    return out
+
+
+def resolve_root_id(cid: str, index: dict[str, ConversationMeta]) -> str:
+    cur = cid
+    seen = {cur}
+    for _ in range(8):
+        meta = index.get(cur)
+        if not meta or not meta.parent_id or meta.parent_id in seen:
+            break
+        cur = meta.parent_id
+        seen.add(cur)
+    return cur
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join((text or "").split()).strip().lower()
+
+
+def title_matches_window(chat_title: str, win_title: str) -> bool:
+    """Strictly match a root chat's title against an Antigravity desktop window title (no fuzzy cross-chat bleed)."""
+    t = _norm_ws(chat_title)
+    w = _norm_ws(win_title)
+    if not t or not w:
+        return False
+    if w == t:
+        return True
+    for sep in (" - ", " — ", " – ", " | "):
+        if w.startswith(t + sep):
+            return True
+    if w.endswith("...") or w.endswith("…"):
+        stem = w.rstrip(".…").strip()
+        if len(stem) >= 4:
+            if t.startswith(stem):
+                return True
+            for sep in (" - ", " — ", " – ", " | "):
+                if stem.startswith(t + sep):
+                    return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -201,7 +410,28 @@ class ConversationSnapshot:
     counter_text: str | None = None
 
 
-def build_snapshot(state: dict, now: float | None = None) -> ConversationSnapshot | None:
+@dataclass(frozen=True)
+class ConversationMember:
+    conversation_id: str
+    label: str
+    is_root: bool
+    snapshot: ConversationSnapshot
+    first_seen_ts: float
+    agent_name: str = ""
+
+
+@dataclass(frozen=True)
+class ConversationGroup:
+    root_id: str
+    title: str
+    members: tuple[ConversationMember, ...]
+    active_count: int
+    all_done: bool
+    latest_done_at: float | None
+    latest_update: float
+
+
+def build_snapshot(state: dict, now: float | None = None, force_keep: bool = False) -> ConversationSnapshot | None:
     """Combine a hook state JSON object with its transcript.jsonl tail."""
     now = time.time() if now is None else now
     cid = str(state.get("conversationId") or "").lower()
@@ -217,7 +447,7 @@ def build_snapshot(state: dict, now: float | None = None) -> ConversationSnapsho
 
     if status == "done":
         anchor_done = done_at if done_at is not None else ts
-        if now - anchor_done >= FINISH_HOLD:
+        if not force_keep and (now - anchor_done >= FINISH_HOLD):
             return None
         rows = parsed["steps"]
         if rows:
@@ -226,7 +456,7 @@ def build_snapshot(state: dict, now: float | None = None) -> ConversationSnapsho
         label = parsed["last_tool"] or parsed["focus"] or state.get("toolHint") or "任务已完成"
         return ConversationSnapshot(cid, ((safe_text(label), "completed"),), True, False, last_signal, anchor_done, "done", "已完成")
 
-    if now - last_signal >= EXPIRE:
+    if not force_keep and (now - last_signal >= EXPIRE):
         return None
 
     stale = (now - last_signal) >= STALE
@@ -250,26 +480,146 @@ def build_snapshot(state: dict, now: float | None = None) -> ConversationSnapsho
     return ConversationSnapshot(cid, ((safe_text(label), row_state),), False, stale, last_signal, None, "hook", counter)
 
 
-def load_active_snapshot(state_dir: Path = STATE_DIR, now: float | None = None) -> ConversationSnapshot | None:
-    """Return the freshest active (or freshly completed & fading) conversation snapshot."""
-    now = time.time() if now is None else now
+def _read_state_files(state_dir: Path, now: float) -> dict[str, dict]:
+    records: dict[str, dict] = {}
     if not state_dir.is_dir():
-        return None
-    best: ConversationSnapshot | None = None
+        return records
     for file in state_dir.glob("*.json"):
+        if file.name.startswith("."):
+            continue
         try:
             state = json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        snap = build_snapshot(state, now=now)
-        if snap is None:
-            # Clean up long-expired tiny state files opportunistically (> 2 * EXPIRE)
+        if not isinstance(state, dict):
+            continue
+        cid = str(state.get("conversationId") or "").lower()
+        if not VALID_ID.fullmatch(cid):
+            continue
+        ts = float(state.get("ts") or 0.0)
+        if now - ts > EXPIRE * 2:
             try:
-                if now - float(state.get("ts") or 0.0) > EXPIRE * 2:
-                    file.unlink(missing_ok=True)
+                file.unlink(missing_ok=True)
             except OSError:
                 pass
             continue
-        if best is None or snap.updated_at > best.updated_at:
+        records[cid] = state
+    return records
+
+
+def _build_group(
+    root_id: str,
+    group_cids: list[str],
+    records: dict[str, dict],
+    index: dict[str, ConversationMeta],
+    now: float,
+) -> ConversationGroup | None:
+    # Determine whether ANY member in this root chat / swarm is currently active or still fading out.
+    live_snaps: dict[str, ConversationSnapshot] = {}
+    for cid in group_cids:
+        snap = build_snapshot(records[cid], now=now, force_keep=False)
+        if snap is not None:
+            live_snaps[cid] = snap
+
+    if not live_snaps:
+        return None
+
+    # While ANY swarm member is still live (active or fading out), keep all siblings browsable so view never jumps.
+    members: list[ConversationMember] = []
+    for cid in group_cids:
+        snap = live_snaps.get(cid)
+        if snap is None:
+            snap = build_snapshot(records[cid], now=now, force_keep=True)
+        if snap is None:
+            continue
+        meta = index.get(cid)
+        is_root = cid == root_id
+        agent_name = meta.agent_name if meta else ""
+        if is_root:
+            label = "主控"
+        elif agent_name:
+            label = agent_name
+        else:
+            label = f"子任务"
+        first_seen = float(records[cid].get("firstSeenTs") or records[cid].get("ts") or 0.0)
+        members.append(ConversationMember(cid, label, is_root, snap, first_seen, agent_name))
+
+    if not members:
+        return None
+
+    # Deterministic order: coordinator first, then stable creation/name order (never jumps on timestamps!).
+    members.sort(key=lambda m: (0 if m.is_root else 1, round(m.first_seen_ts, 3), m.agent_name, m.conversation_id))
+    # Number unnamed sibling workers cleanly.
+    unnamed_n = 0
+    numbered: list[ConversationMember] = []
+    for m in members:
+        if not m.is_root and not m.agent_name:
+            unnamed_n += 1
+            numbered.append(ConversationMember(m.conversation_id, f"成员 {unnamed_n}", m.is_root, m.snapshot, m.first_seen_ts, m.agent_name))
+        else:
+            numbered.append(m)
+
+    active_count = sum(1 for m in numbered if not m.snapshot.done)
+    all_done = active_count == 0
+    done_times = [m.snapshot.done_at for m in numbered if m.snapshot.done_at is not None]
+    latest_done = max(done_times) if (all_done and done_times) else None
+    latest_update = max(m.snapshot.updated_at for m in numbered)
+    root_meta = index.get(root_id)
+    title = root_meta.title if root_meta else ""
+    return ConversationGroup(root_id, title, tuple(numbered), active_count, all_done, latest_done, latest_update)
+
+
+def load_active_group(
+    state_dir: Path = STATE_DIR,
+    now: float | None = None,
+    window_title: str | None = None,
+    db_path: Path = SUMMARIES_DB,
+    annotations_dir: Path = ANNOTATIONS_DIR,
+) -> ConversationGroup | None:
+    """Return the active ConversationGroup strictly bound to window_title (or freshest group if window_title is None)."""
+    now = time.time() if now is None else now
+    records = _read_state_files(state_dir, now)
+    if not records:
+        return None
+
+    index = load_conversation_index(db_path, annotations_dir, tuple(sorted(records)))
+    groups_map: dict[str, list[str]] = {}
+    for cid in records:
+        root_id = resolve_root_id(cid, index)
+        groups_map.setdefault(root_id, []).append(cid)
+
+    if window_title is not None:
+        if not _norm_ws(window_title):
+            return None
+        matched_roots: list[str] = []
+        for root_id in groups_map:
+            meta = index.get(root_id)
+            if meta and title_matches_window(meta.title, window_title):
+                matched_roots.append(root_id)
+        # Fail closed on 0 matches (brand-new / unrelated chat) or ambiguous 2+ matches!
+        if len(matched_roots) != 1:
+            return None
+        rid = matched_roots[0]
+        return _build_group(rid, groups_map[rid], records, index, now)
+
+    # Headless / unit-test fallback (window_title=None): pick freshest active group.
+    best: ConversationGroup | None = None
+    for rid, cids in groups_map.items():
+        grp = _build_group(rid, cids, records, index, now)
+        if grp is None:
+            continue
+        if best is None or grp.latest_update > best.latest_update:
+            best = grp
+    return best
+
+
+def load_active_snapshot(state_dir: Path = STATE_DIR, now: float | None = None) -> ConversationSnapshot | None:
+    """Legacy helper returning the freshest active snapshot when window binding is not specified."""
+    now = time.time() if now is None else now
+    records = _read_state_files(state_dir, now)
+    best: ConversationSnapshot | None = None
+    for state in records.values():
+        snap = build_snapshot(state, now=now)
+        if snap is not None and (best is None or snap.updated_at > best.updated_at):
             best = snap
     return best
