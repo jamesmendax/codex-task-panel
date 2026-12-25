@@ -1,6 +1,6 @@
 # Antigravity Task Panel（`antigravity` 分支）
 
-面向 Windows 桌面版 **Antigravity 2.0** 的轻量化、点击穿透实时任务进度浮层。
+面向 Windows 桌面版 **Antigravity 2.0** 的轻量化、点击穿透实时任务进度浮层（当前版本：`0.3.0`）。
 
 ![右侧概览下方展开清单全窗高清预览](preview.png)
 
@@ -28,6 +28,14 @@
 - **空闲零内存占用**：无常驻 MCP 服务或守护进程。仅在对话活跃期间由 Antigravity 生命周期钩子按需拉起单个 `pythonw.exe -I -B -S` 浮层，全部完成后约 `3.2s` 淡出并自动退出（关闭主窗口或超过 `15` 分钟无更新也会自动退出）。
 - **原生数据源与安全边界**：仅注册 `SessionStart`、`PreInvocation`、`PostToolUse`、`PostInvocation`、`Stop`（**绝不注册 `PreToolUse`**，不影响原有审批策略），配合 Win32 `WakeEvent` 与 `(size, mtime_ns)` 尾读缓存实现即时响应。
 - **默认中文与硬截断防遮挡**：内建全量工具中文标签与「执行工具」兜底，忽略元工具覆盖；Python 端按完整候选字符串（含省略号及中英混排字体回退）测量宽度，与右侧计数之间始终保留安全间距。
+
+## 0.3.0 更新
+
+- **兼容 Antigravity 2.0 浮层 `Overview` 与安全降级**：拆解浮层身份豁免与停靠几何门禁；窄窗、滑入动画、过长展开或双浮层交叉期间不再误阻断整板，而是自然降级到输入框胶囊模式（真实模态弹窗与 `alertdialog` 仍阻断）。
+- **全表前缀 / 截断防串屏与缓存加固**：窗口标题匹配在全部 root 对话（含非活跃对话）内执行前缀与 28 字截断冲突检测（fail-closed）；`.pbtxt` 原地改名及时失效缓存，SQLite 瞬时锁超时回退上一份可用索引，支持通过 `conversation_parents` 拉取祖先。
+- **并发锁与退避重试**：`hook_bridge.py` 增加每对话字节锁（`msvcrt.locking`）、读失败不覆写保护、单调防回退与 Windows `os.replace` 多档退避重试；活跃组保留超期旧已完成成员并剔除过期 `running` 成员。
+- **蜂群防抖与 `Locator` 线程安全**：`Locator` 加锁并杜绝跨对话 / 跨配置 `Place` 复用与 `misses` 串染；`pinned` 成员单帧缺失不覆写回主控；`Popup` 在布局不变时复用 `Surface`、保留未完成的 `0.19s` 对勾动画并将到达帧纳入 `1/48` 节流；`ClickZone` 过滤孤立松开事件并在淡出结束时隐藏。
+- **区分「回合结束等待后台任务」与「真正已完成」**：`Stop` 后若数据库仍报告 `not_fully_idle=1` 且步骤未全部完成（或未调用 `update_steps`），保持浮层显示并标记 `等待后台`（结合 `.system_generated/tasks/*.log` 最新 `mtime` 刷新活跃度）；全完成或 `not_fully_idle=0`（含 `swarm_wait` 停泊）仍按 `FINISH_HOLD` 正常淡出退出。
 
 ## 环境要求
 
@@ -68,7 +76,7 @@ py -3 -I -B -S -X utf8 setup_panel.py uninstall
 
 ## 测试
 
-运行完整 Windows 测试套件（**23 项**，覆盖安装/卸载/冲突保护、钩子子进程协议与脱敏、实时出现/更新/超时/淡出/消失与进程自退出、中文工具兜底与元工具忽略、窗口标题严格绑定与空白/重名隔离、蜂群稳定分组与嵌套归组、无焦点 `ClickZone` 窗口标志、混合脚本截断防重叠、深浅双色 GDI+ 原生渲染等）：
+运行完整 Windows 测试套件（**30 项**，覆盖安装/卸载/冲突保护、钩子子进程协议与并发锁/重试/单调防回退/脱敏、实时出现/更新/超时/淡出/消失与进程自退出、回合结束等待后台任务与 `tasks/*.log` 活跃度续期、中文工具兜底与元工具忽略、全表窗口标题严格绑定与前缀/截断防串屏、DB 锁兜底与 `.pbtxt` 缓存失效、蜂群稳定分组与嵌套归组、`Overview` 浮层解耦降级、`Locator` 线程安全、`pinned` 防瞬时覆盖、`Surface` 复用与对勾动画保留、无焦点 `ClickZone` 窗口标志、混合脚本截断防重叠、深浅双色 GDI+ 原生渲染等）：
 
 ```console
 py -3 -I -B -S -X utf8 test_panel.py -v

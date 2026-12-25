@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import suppress
 import ctypes as c
 from ctypes import wintypes as w
@@ -88,23 +88,31 @@ EX_STYLE = 0x00080000 | 0x00000080 | 0x08000000 | 0x00000020
 BTN_EX_STYLE = 0x00080000 | 0x00000080 | 0x08000000
 BTN_CLASS = "AgyTaskPanelClickZone"
 _CLICK_ZONES: dict[int, object] = {}
+_PRESSED_ZONES: set[int] = set()
 _BTN_CLASS_REGISTERED = False
 
 
 def _click_zone_proc(hwnd, msg, wp, lp):
+    key = int(hwnd or 0)
     if msg == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
         return 3
     if msg == 0x0084:  # WM_NCHITTEST -> HTCLIENT
         return 1
     if msg == 0x0201:  # WM_LBUTTONDOWN
+        _PRESSED_ZONES.add(key)
         return 0
-    if msg == 0x0202:  # WM_LBUTTONUP
-        cb = _CLICK_ZONES.get(int(hwnd or 0))
-        if cb:
-            cb(0)
+    if msg == 0x0202:  # WM_LBUTTONUP (ignore orphaned releases dragged in from outside)
+        if key in _PRESSED_ZONES:
+            _PRESSED_ZONES.discard(key)
+            cb = _CLICK_ZONES.get(key)
+            if cb:
+                cb(0)
+        return 0
+    if msg == 0x02A3:  # WM_MOUSELEAVE
+        _PRESSED_ZONES.discard(key)
         return 0
     if msg == 0x020A:  # WM_MOUSEWHEEL
-        cb = _CLICK_ZONES.get(int(hwnd or 0))
+        cb = _CLICK_ZONES.get(key)
         if cb:
             delta = c.c_short((wp >> 16) & 0xFFFF).value
             cb(-1 if delta > 0 else 1)
@@ -153,6 +161,8 @@ class ClickZone:
         self.rect = rect
 
     def hide(self):
+        if self.hwnd:
+            _PRESSED_ZONES.discard(int(self.hwnd))
         if self.shown:
             show_win(self.hwnd, 0)
             self.shown = False
@@ -160,7 +170,9 @@ class ClickZone:
 
     def close(self):
         if self.hwnd:
-            _CLICK_ZONES.pop(int(self.hwnd), None)
+            key = int(self.hwnd)
+            _PRESSED_ZONES.discard(key)
+            _CLICK_ZONES.pop(key, None)
             destroy_window(self.hwnd)
             self.hwnd = None
             self.shown = False
@@ -188,7 +200,9 @@ class Popup:
         if not self.hwnd:
             raise c.WinError(c.get_last_error())
         self.shown = False
-        self.picture = self.key = self.position = None
+        self.picture = self.key = self.content_key = self.position = None
+        self.rendered_lo = self.rendered_hi = 0
+        self.arrivals_indices: tuple[int, ...] = ()
         self.message = w.MSG()
         self.birth = self.changed = self.last_frame = 0.0
         self.alpha = 0
@@ -227,7 +241,9 @@ class Popup:
         self.position = None
         if self.picture:
             self.picture.close()
-            self.picture = self.key = None
+            self.picture = self.key = self.content_key = None
+        self.rendered_lo = self.rendered_hi = 0
+        self.arrivals_indices = ()
 
     def close(self):
         self.hide()
@@ -252,17 +268,52 @@ class Popup:
         member_label: str | None = None,
         member_pos: tuple[int, int] | None = None,
     ):
+        content_key = (place.thread, place.width, place.scale, place.form, light, counter_text, member_label, member_pos, rows)
         key = (place.thread, place.width, place.maximum, place.scale, place.form, light, counter_text, member_label, member_pos, rows)
-        fresh = key != self.key
+        same_layout = (
+            self.picture is not None
+            and self.content_key == content_key
+            and (place.form == "strip" or self.rendered_lo <= place.maximum <= self.rendered_hi)
+        )
+        fresh = (key != self.key) and not same_layout
         if fresh:
-            former = self.key[-1] if self.key and self.key[0] == place.thread else ()
+            same_thread = bool(self.key and self.key[0] == place.thread)
+            former = self.key[-1] if same_thread else ()
             arrived = newly_completed(former, rows)
-            new_image = Drawing(rows, place.width, place.maximum, place.scale, arrived, place.form, light, counter_text, member_label, member_pos)
+            keep_arrivals = ()
+            if (
+                not arrived
+                and same_thread
+                and self.picture is not None
+                and self.picture.arrivals
+                and self.arrivals_indices
+                and now - self.changed < 0.19
+            ):
+                keep_arrivals = tuple(
+                    i for i in self.arrivals_indices
+                    if i < len(rows) and i < len(former) and rows[i] == former[i] and rows[i][1] == "completed"
+                )
+            if arrived:
+                draw_arrived = arrived
+                self.arrivals_indices = tuple(arrived)
+                next_changed = now
+            elif keep_arrivals:
+                draw_arrived = list(keep_arrivals)
+                self.arrivals_indices = keep_arrivals
+                next_changed = self.changed
+            else:
+                draw_arrived = []
+                self.arrivals_indices = ()
+                next_changed = now
+            new_image = Drawing(rows, place.width, place.maximum, place.scale, draw_arrived, place.form, light, counter_text, member_label, member_pos)
             if self.picture:
                 self.picture.close()
             self.picture = new_image
             self.key = key
-            self.changed = now
+            self.content_key = content_key
+            self.rendered_lo = new_image.height
+            self.rendered_hi = (10**9 if place.maximum >= 46 * len(rows) + 44 else place.maximum) if place.form == "rail" else 10**9
+            self.changed = next_changed
             if not self.shown:
                 self.birth = now
         pic = self.picture
@@ -271,10 +322,13 @@ class Popup:
         amount = round(255 * (1 - (1 - opacity) ** 2))
         x = round(place.center - s.w / 2)
         y = round(place.base) if place.anchor_top else round(place.base - s.h + PAD * place.scale)
-        if not fresh and self.position == (x, y) and amount == self.alpha and not pic.arrivals:
-            if not pic.active or now - self.last_frame < 1 / 48:
+        animating = bool(pic.active or pic.arrivals)
+        if not fresh and self.position == (x, y) and amount == self.alpha:
+            if not animating or now - self.last_frame < 1 / 48:
                 return
         pic.frame(now, now - self.changed)
+        if not pic.arrivals:
+            self.arrivals_indices = ()
         origin, extent, local = w.POINT(x, y), w.SIZE(s.w, s.h), w.POINT(0, 0)
         blend = Blend(0, 0, amount, 1)
         if not update_layered(self.hwnd, None, ref(origin), ref(extent), s.dc, ref(local), 0, ref(blend), 2):
@@ -283,7 +337,13 @@ class Popup:
             if not move(self.hwnd, pointer(-1), 0, 0, 0, 0, 0x0010 | 0x0040 | 0x0200 | 3):
                 raise c.WinError(c.get_last_error())
             self.shown = True
-        self._sync_zones(x, y, place.scale, pic)
+        if leaving <= 0.0:
+            if self.prev_zone:
+                self.prev_zone.hide()
+            if self.next_zone:
+                self.next_zone.hide()
+        else:
+            self._sync_zones(x, y, place.scale, pic)
         self.alpha, self.position, self.last_frame = amount, (x, y), now
 
 
@@ -294,28 +354,37 @@ class Locator:
         self.wake = threading.Event()
         self.halt = threading.Event()
         self.notify_fn = notify_fn
+        self._lock = threading.Lock()
         self.request = None
         self.answer = None
+        self.misses = 0
         self.thread = threading.Thread(target=self.run, name="AgyTaskLocator", daemon=True)
         self.thread.start()
 
     def submit(self, job):
-        if job != self.request:
-            prev = self.answer
-            self.request = job
-            if (
-                job is not None
-                and prev is not None
-                and prev[0] is not None
-                and prev[0][0] == job[0]
-                and prev[2] is not None
-                and (time.monotonic() - prev[1]) < 2.5
-            ):
-                kept = Place(job[1], prev[2].center, prev[2].base, prev[2].width, prev[2].maximum, prev[2].scale, prev[2].form, prev[2].anchor_top)
-                self.answer = (job, prev[1], kept)
-            elif job is None:
-                self.answer = None
+        changed = False
+        with self._lock:
+            if job != self.request:
+                changed = True
+                prev = self.answer
+                self.request = job
+                self.misses = 0
+                if (
+                    job is not None
+                    and prev is not None
+                    and prev[0] == job
+                    and prev[2] is not None
+                    and (time.monotonic() - prev[1]) < 2.5
+                ):
+                    self.answer = prev
+                else:
+                    self.answer = None
+        if changed:
             self.wake.set()
+
+    def current_answer(self):
+        with self._lock:
+            return self.answer
 
     def close(self):
         self.halt.set()
@@ -324,14 +393,15 @@ class Locator:
 
     def run(self):
         try:
-            misses = 0
             last_match = 0.0
             with automation() as client:
                 while not self.halt.is_set():
                     self.wake.clear()
-                    job = self.request
+                    with self._lock:
+                        job = self.request
+                        if not job:
+                            self.misses = 0
                     if not job:
-                        misses = 0
                         self.wake.wait(1.0)
                         continue
                     window, thread_id, cfg = job
@@ -340,24 +410,31 @@ class Locator:
                         with suppress(Exception):
                             place = locate(client, window, thread_id, cfg)
                     now = time.monotonic()
-                    if job == self.request:
-                        if get_foreground() != window[0]:
-                            misses = 0
-                            self.answer = (job, now, None)
-                        elif place is not None:
-                            misses = 0
-                            last_match = now
-                            self.answer = (job, now, place)
-                        else:
-                            misses += 1
-                            prev = self.answer
-                            if misses >= 2 or not (prev and prev[0] == job and prev[2] is not None and now - prev[1] < 2.5):
+                    notify = False
+                    with self._lock:
+                        if job == self.request:
+                            notify = True
+                            if get_foreground() != window[0]:
+                                self.misses = 0
                                 self.answer = (job, now, None)
+                            elif place is not None:
+                                self.misses = 0
+                                last_match = now
+                                self.answer = (job, now, place)
+                            else:
+                                self.misses += 1
+                                prev = self.answer
+                                if self.misses >= 2 or not (
+                                    prev and prev[0] == job and prev[2] is not None and now - prev[1] < 2.5
+                                ):
+                                    self.answer = (job, now, None)
+                    if notify:
                         self.notify_fn()
                     delay = 0.16 if place else (0.06 if now - last_match < 1.6 else 0.48)
                     self.wake.wait(delay)
         except OSError:
-            self.answer = None
+            with self._lock:
+                self.answer = None
 
 
 def resolve_light(theme_opt: str) -> bool:
@@ -447,11 +524,14 @@ def run_daemon(theme_override: str | None = None) -> int:
     locator = None
     last_cfg_read = 0.0
     last_app_check = 0.0
+    last_any_active_check = -1.0
+    cached_any_active = False
     last_diag_key = None
     app_open = True
     idle_since: float | None = None
-    pinned: dict[str, str] = {}
-    pending_step = [0]
+    pinned: OrderedDict[str, str] = OrderedDict()
+    pending_step: list = [None, 0]
+    current_root: list[str | None] = [None]
     cfg = load_anchors()
 
     def signal_loop():
@@ -459,7 +539,13 @@ def run_daemon(theme_override: str | None = None) -> int:
             set_event(wake_event)
 
     def on_step(delta: int):
-        pending_step[0] += delta
+        root_id = current_root[0]
+        if not root_id:
+            return
+        if pending_step[0] != root_id:
+            pending_step[0] = root_id
+            pending_step[1] = 0
+        pending_step[1] += delta
         signal_loop()
 
     try:
@@ -480,7 +566,16 @@ def run_daemon(theme_override: str | None = None) -> int:
             win_title = window_title(fg) if window else ""
             # Strict Codex-grade per-window binding: never display another chat's tasks on this window.
             group = load_active_group(now=now_wall, window_title=win_title) if window else None
-            any_active = (group is not None) or (load_active_group(now=now_wall, window_title=None) is not None)
+            if group is not None:
+                any_active = True
+                cached_any_active = True
+                last_any_active_check = now_mono
+            elif now_mono - last_any_active_check >= 0.5:
+                cached_any_active = load_active_group(now=now_wall, window_title=None) is not None
+                last_any_active_check = now_mono
+                any_active = cached_any_active
+            else:
+                any_active = cached_any_active
 
             if window is not None:
                 app_open = True
@@ -511,21 +606,30 @@ def run_daemon(theme_override: str | None = None) -> int:
             member_idx = 0
             member_pos = None
             if group and group.members:
-                delta = pending_step[0]
-                pending_step[0] = 0
-                member_idx = select_member_index(group.members, pinned.get(group.root_id, group.root_id), delta)
+                current_root[0] = group.root_id
+                delta = pending_step[1] if pending_step[0] == group.root_id else 0
+                pending_step[0] = None
+                pending_step[1] = 0
+                desired_id = pinned.get(group.root_id, group.root_id)
+                member_idx = select_member_index(group.members, desired_id, delta)
                 member = group.members[member_idx]
-                pinned[group.root_id] = member.conversation_id
+                if delta:
+                    pinned[group.root_id] = member.conversation_id
+                    pinned.move_to_end(group.root_id)
+                    while len(pinned) > 32:
+                        pinned.popitem(last=False)
                 if len(group.members) >= 2:
                     member_pos = (member_idx + 1, len(group.members))
             else:
-                pending_step[0] = 0
+                current_root[0] = None
+                pending_step[0] = None
+                pending_step[1] = 0
 
             snap = member.snapshot if member else None
             # Anchor Locator to group.root_id so cycling swarm members never triggers a UIA rescan.
             job = (window, group.root_id, cfg) if (window and group and snap) else None
             locator.submit(job)
-            match = locator.answer
+            match = locator.current_answer()
             place = match[2] if (job and match and match[0] == job and now_mono - match[1] < 2.5) else None
 
             diag_key = (

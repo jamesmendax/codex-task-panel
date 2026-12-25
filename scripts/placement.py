@@ -28,7 +28,7 @@ DEFAULT_ANCHORS = {
     "right_pane_role": "complementary",
     "right_pane_exclude_class_substrings": ["left-sidebar", "left-panel", "activitybar"],
     "overview_gap": 12,
-    "overview_labels": ["Overview", "Review", "Files", "Terminal", "Plugins", "Background Tasks", "Artifacts"],
+    "overview_labels": ["Overview", "Review", "Files", "Browser", "Terminal", "Plugins", "Background Tasks", "Uploads", "Artifacts"],
     "composer_control_types": [50003, 50004],  # Antigravity uses 50003 (combobox); keep 50004 (edit) fallback
     "composer_class_substrings": ["rounded-md", "cursor-text"],
     "toolbar_button_class_substrings": [],
@@ -193,7 +193,30 @@ def corner_place(window, thread: str, cfg: dict) -> Place:
     return Place(thread, center, base, width, max_h, scale, "rail")
 
 
-def _find_overview_rail(window, thread: str, controls, scale: float, cfg: dict) -> Place | None:
+def _is_overview_identity(item) -> bool:
+    """True for Antigravity 2.0's floating Overview popover regardless of animation/bounds."""
+    cls, role = item[3], item[4]
+    nm = ((item[5] if len(item) > 5 else "") or "").strip().lower()
+    return role == "dialog" and (nm == "overview" or "animate-overview-panel" in (cls or "").lower())
+
+
+def _is_overview_dialog(item, window, scale: float) -> bool:
+    """True when Antigravity 2.0's floating Overview panel fits safe top-right rail bounds."""
+    if not _is_overview_identity(item):
+        return False
+    b = item[1]
+    _, _, wx, wy, ww, wh, _ = window
+    w, h = b[2] - b[0], b[3] - b[1]
+    return (
+        b[0] >= wx + ww * 0.55
+        and b[2] <= wx + ww + 2
+        and wy + 20 * scale <= b[1] <= wy + wh * 0.35
+        and 160 * scale <= w <= 560 * scale
+        and 60 * scale <= h <= wh * 0.85
+    )
+
+
+def _find_overview_rail(window, thread: str, controls, scale: float, cfg: dict, editor_box=None) -> Place | None:
     """Dock the full checklist card plumb-aligned directly below Antigravity 2.0's right Overview card."""
     _, _, wx, wy, ww, wh, _ = window
     labels = {s.lower() for s in (cfg.get("overview_labels") or DEFAULT_ANCHORS["overview_labels"])}
@@ -208,86 +231,102 @@ def _find_overview_rail(window, thread: str, controls, scale: float, cfg: dict) 
     if has_right_doc:
         return None
 
-    # 1. Anchor strictly on the unique top-right "Overview" header itself (immune to chat buttons like [Review]).
-    overviews = [
-        item[1] for item in controls
-        if ((item[5] if len(item) > 5 else "") or "").strip().lower() == "overview"
-        and item[1][0] >= wx + ww * 0.72
-        and item[1][2] <= wx + ww + 2
-        and wy + 24 * scale <= item[1][1] <= wy + wh * 0.28
-    ]
-    if len(overviews) != 1:
+    ov_dialogs = [item for item in controls if _is_overview_dialog(item, window, scale)]
+    if len(ov_dialogs) == 1:
+        card_left, _, card_right, card_bottom = ov_dialogs[0][1]
+    elif any(_is_overview_identity(item) for item in controls):
+        # Floating Overview exists but is mid-animation / narrow / too tall: degrade cleanly to strip.
         return None
-    ov = overviews[0]
-
-    # 2. Only accept Overview section items aligned within the same narrow right column.
-    hits = []
-    for item in controls:
-        k, b = item[0], item[1]
-        nm = ((item[5] if len(item) > 5 else "") or "").strip().lower()
-        if not nm:
-            continue
-        if b[0] < ov[0] - 28 * scale or b[0] > ov[0] + 64 * scale or b[2] > wx + ww + 2:
-            continue
-        if b[1] < ov[1] - 4 * scale or b[1] > min(wy + wh * 0.72, ov[1] + 580 * scale):
-            continue
-        if nm in labels or any(nm.startswith(lbl + " ") for lbl in labels):
-            hits.append((k, b, nm))
-    if len(hits) < 2:
-        return None
-
-    hits_bottom = max(b[3] for _, b, _ in hits)
-
-    # 3. Prefer the exact enclosing rounded Overview card Group (50026) for 1:1 left/right/bottom alignment.
-    card_containers = [
-        item[1] for item in controls
-        if item[0] == 50026
-        and item[1][0] >= wx + ww * 0.70
-        and item[1][0] <= ov[0] + 2 * scale
-        and item[1][2] >= max(b[2] for _, b, _ in hits) - 2 * scale
-        and item[1][2] <= wx + ww + 2
-        and item[1][1] <= ov[1] + 2 * scale
-        and item[1][3] >= hits_bottom - 2 * scale
-        and 160 * scale <= (item[1][2] - item[1][0]) <= 520 * scale
-        and (item[1][3] - item[1][1]) <= wh * 0.62
-        and (item[1][3] - item[1][1]) >= 90 * scale
-    ]
-    if card_containers:
-        # Tightest enclosing card box = exact Overview rounded rectangle.
-        card_left, _, card_right, card_bottom = min(
-            card_containers, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])
-        )
     else:
-        col_buttons = [
+        # 1. Anchor strictly on the unique top-right "Overview" header itself (immune to chat buttons like [Review]).
+        overviews = [
             item[1] for item in controls
-            if item[0] == 50000
-            and ov[0] - 28 * scale <= item[1][0] <= ov[0] + 16 * scale
+            if not _is_overview_identity(item)
+            and ((item[5] if len(item) > 5 else "") or "").strip().lower() == "overview"
+            and item[1][0] >= wx + ww * 0.72
             and item[1][2] <= wx + ww + 2
-            and 140 * scale <= (item[1][2] - item[1][0]) <= 500 * scale
-            and (item[1][3] - item[1][1]) <= 64 * scale
-            and ov[1] - 12 * scale <= item[1][1] <= wy + wh - 40 * scale
+            and wy + 24 * scale <= item[1][1] <= wy + wh * 0.28
         ]
-        if not col_buttons:
+        if len(overviews) != 1:
             return None
-        pad_x = round(8 * scale)
-        card_left = min(b[0] for b in col_buttons) - pad_x
-        card_right = max(b[2] for b in col_buttons) + pad_x
-        card_bottom = hits_bottom
-        for b in sorted(col_buttons, key=lambda x: x[1]):
-            if b[1] >= ov[1] and b[1] <= card_bottom + 72 * scale:
-                card_bottom = max(card_bottom, b[3])
-        card_bottom += round(8 * scale)
+        ov = overviews[0]
+
+        # 2. Only accept Overview section items aligned within the same narrow right column.
+        hits = []
+        for item in controls:
+            k, b = item[0], item[1]
+            nm = ((item[5] if len(item) > 5 else "") or "").strip().lower()
+            if not nm:
+                continue
+            if b[0] < ov[0] - 28 * scale or b[0] > ov[0] + 64 * scale or b[2] > wx + ww + 2:
+                continue
+            if b[1] < ov[1] - 4 * scale or b[1] > min(wy + wh * 0.72, ov[1] + 580 * scale):
+                continue
+            if nm in labels or any(nm.startswith(lbl + " ") for lbl in labels):
+                hits.append((k, b, nm))
+        if len(hits) < 2:
+            return None
+
+        hits_bottom = max(b[3] for _, b, _ in hits)
+
+        # 3. Prefer the exact enclosing rounded Overview card Group (50026) for 1:1 left/right/bottom alignment.
+        card_containers = [
+            item[1] for item in controls
+            if item[0] == 50026
+            and item[1][0] >= wx + ww * 0.70
+            and item[1][0] <= ov[0] + 2 * scale
+            and item[1][2] >= max(b[2] for _, b, _ in hits) - 2 * scale
+            and item[1][2] <= wx + ww + 2
+            and item[1][1] <= ov[1] + 2 * scale
+            and item[1][3] >= hits_bottom - 2 * scale
+            and 160 * scale <= (item[1][2] - item[1][0]) <= 520 * scale
+            and (item[1][3] - item[1][1]) <= wh * 0.62
+            and (item[1][3] - item[1][1]) >= 90 * scale
+        ]
+        if card_containers:
+            # Tightest enclosing card box = exact Overview rounded rectangle.
+            card_left, _, card_right, card_bottom = min(
+                card_containers, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])
+            )
+        else:
+            col_buttons = [
+                item[1] for item in controls
+                if item[0] == 50000
+                and ov[0] - 28 * scale <= item[1][0] <= ov[0] + 16 * scale
+                and item[1][2] <= wx + ww + 2
+                and 140 * scale <= (item[1][2] - item[1][0]) <= 500 * scale
+                and (item[1][3] - item[1][1]) <= 64 * scale
+                and ov[1] - 12 * scale <= item[1][1] <= wy + wh - 40 * scale
+            ]
+            if not col_buttons:
+                return None
+            pad_x = round(8 * scale)
+            card_left = min(b[0] for b in col_buttons) - pad_x
+            card_right = max(b[2] for b in col_buttons) + pad_x
+            card_bottom = hits_bottom
+            for b in sorted(col_buttons, key=lambda x: x[1]):
+                if b[1] >= ov[1] and b[1] <= card_bottom + 72 * scale:
+                    card_bottom = max(card_bottom, b[3])
+            card_bottom += round(8 * scale)
 
     gap = round(cfg.get("overview_gap", 12) * scale)
     card_top = card_bottom + gap
-    free_h = int((wy + wh - 24 * scale - card_top) / scale)
+    bottom_limit = wy + wh - 24 * scale
+    if editor_box is not None and editor_box[2] > card_left and editor_box[0] < card_right and editor_box[1] > card_top:
+        bottom_limit = min(bottom_limit, editor_box[1] - 12 * scale)
+    free_h = int((bottom_limit - card_top) / scale)
     card_w = max(cfg["rail_min_width"], min(440, int(round((card_right - card_left) / scale))))
     if free_h < 100 or (card_right - card_left) < cfg["rail_min_width"] * scale:
         return None
     center_x = (card_left + card_right) // 2
     max_h = min(460, free_h)
     spot = Place(thread, center_x, card_top, card_w, max_h, scale, "rail", anchor_top=True)
-    if any(item[4] in ("menu", "dialog", "alertdialog", "listbox", "tooltip") and overlaps(item[1], spot) for item in controls):
+    if any(
+        item[4] in ("menu", "dialog", "alertdialog", "listbox", "tooltip")
+        and not _is_overview_identity(item)
+        and overlaps(item[1], spot)
+        for item in controls
+    ):
         return None
     return spot
 
@@ -313,19 +352,28 @@ def locate(client, window, thread: str, cfg: dict | None = None) -> Place | None
         filters.extend(label_filters)
         filters.append((30003, 50026))
     controls = find_controls(client, hwnd, filters, limit=768, details=True, include_name=True)
-    if any(item[4] in ("dialog", "alertdialog", "menu", "listbox") for item in controls):
+    if any(
+        item[4] in ("dialog", "alertdialog", "menu", "listbox")
+        and not _is_overview_identity(item)
+        for item in controls
+    ):
         return None
 
     # Find unique composer edit box if present (helps bound right pane check).
     _, _, wx, wy, ww, wh, _ = window
-    edits = [
-        item[1] for item in controls
+    cls_hints = tuple(s.lower() for s in cfg.get("composer_class_substrings") or ())
+    raw_edits = [
+        item for item in controls
         if item[0] in edit_kinds and item[4] in ("combobox", "textbox", "") and (item[1][2] - item[1][0]) >= 160 * scale and item[1][3] > wy + wh * 0.55
     ]
-    editor_box = edits[0] if len(edits) == 1 else None
+    if len(raw_edits) > 1 and cls_hints:
+        hinted = [item for item in raw_edits if any(h in (item[3] or "").lower() for h in cls_hints)]
+        if hinted:
+            raw_edits = hinted
+    editor_box = raw_edits[0][1] if len(raw_edits) == 1 else None
 
     if mode in ("auto", "rail_only"):
-        overview_spot = _find_overview_rail(window, thread, controls, scale, cfg)
+        overview_spot = _find_overview_rail(window, thread, controls, scale, cfg, editor_box)
         if overview_spot:
             return overview_spot
         rail_spot = _find_rail(client, window, thread, editor_box, controls, scale, cfg)

@@ -198,6 +198,113 @@ class Install(unittest.TestCase):
         parsed = ts.parse_transcript_tail(tf)
         self.assertEqual(parsed["last_tool"], "执行工具")
 
+    def test_hook_bridge_concurrency_monotonic_and_retry(self):
+        import threading
+        from unittest.mock import patch
+
+        sd = self.data_dir / "state_hb"
+        sd.mkdir(parents=True)
+        tf = self.data_dir / "hb.jsonl"
+        tf.write_text("", encoding="utf-8")
+
+        # Monotonic guard: late PostToolUse cannot regress Stop/done; same-ts PostToolUse/PostInvocation ignored.
+        r_start = hook_bridge.process_payload(
+            {"hookEventName": "SessionStart", "conversationId": CHAT, "transcriptPath": str(tf)},
+            state_dir=sd, now=190.0,
+        )
+        self.assertEqual(r_start["firstSeenTs"], 190.0)
+        r_stop = hook_bridge.process_payload(
+            {"hookEventName": "Stop", "conversationId": CHAT, "terminationReason": "NO_TOOL_CALL"},
+            state_dir=sd, now=200.0,
+        )
+        self.assertEqual(r_stop["status"], "done")
+        self.assertEqual(r_stop["doneAt"], 200.0)
+
+        for stale_ev, stale_ts in (("PostToolUse", 199.0), ("PostToolUse", 200.0), ("PostInvocation", 200.0)):
+            kept = hook_bridge.process_payload(
+                {"hookEventName": stale_ev, "conversationId": CHAT, "toolCall": {"name": "run_command", "args": {"toolSummary": "迟到"}}},
+                state_dir=sd, now=stale_ts,
+            )
+            self.assertEqual(kept["status"], "done")
+            self.assertEqual(kept["doneAt"], 200.0)
+
+        # Newer PreInvocation wakes back to running while preserving firstSeenTs and transcriptPath.
+        r_wake = hook_bridge.process_payload(
+            {"hookEventName": "PreInvocation", "conversationId": CHAT},
+            state_dir=sd, now=201.0,
+        )
+        self.assertEqual(r_wake["status"], "running")
+        self.assertEqual(r_wake["firstSeenTs"], 190.0)
+        self.assertEqual(r_wake["transcriptPath"], str(tf))
+
+        # Persistent read error refuses to clobber firstSeenTs / transcriptPath.
+        orig_read = Path.read_text
+        def fail_read(self_path, *args, **kwargs):
+            if self_path.name == f"{CHAT}.json":
+                raise PermissionError("locked")
+            return orig_read(self_path, *args, **kwargs)
+        with patch.object(Path, "read_text", fail_read), patch.object(hook_bridge.time, "sleep", lambda _s: None):
+            self.assertIsNone(
+                hook_bridge.process_payload({"hookEventName": "PostToolUse", "conversationId": CHAT}, state_dir=sd, now=202.0)
+            )
+        persisted = json.loads((sd / f"{CHAT}.json").read_text(encoding="utf-8"))
+        self.assertEqual(persisted["firstSeenTs"], 190.0)
+        self.assertEqual(persisted["transcriptPath"], str(tf))
+
+        # Transient os.replace PermissionError retries and commits cleanly without .tmp leftovers.
+        orig_replace = os.replace
+        calls = [0]
+        def flaky_replace(src, dst):
+            calls[0] += 1
+            if calls[0] <= 2:
+                raise PermissionError("sharing violation")
+            return orig_replace(src, dst)
+        with patch.object(hook_bridge.os, "replace", flaky_replace), patch.object(hook_bridge.time, "sleep", lambda _s: None):
+            rec = hook_bridge.process_payload(
+                {"hookEventName": "PostToolUse", "conversationId": CHAT, "toolCall": {"name": "read_file", "args": {"Path": "a.py"}}},
+                state_dir=sd, now=203.0,
+            )
+        self.assertIsNotNone(rec)
+        self.assertGreaterEqual(calls[0], 3)
+        self.assertEqual(list(sd.glob("*.tmp")), [])
+
+        # Dirty ts/doneAt/firstSeenTs values do not crash process_payload.
+        bad_id = "00000000-0000-4000-8000-0000000000aa"
+        (sd / f"{bad_id}.json").write_text(
+            json.dumps({"conversationId": bad_id, "ts": "bad", "doneAt": True, "firstSeenTs": "nan", "status": "running"}),
+            encoding="utf-8",
+        )
+        recovered = hook_bridge.process_payload(
+            {"hookEventName": "PostToolUse", "conversationId": bad_id, "transcriptPath": str(tf)},
+            state_dir=sd, now=210.0,
+        )
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered["firstSeenTs"], 210.0)
+
+        # Concurrent 8-thread updates preserve firstSeenTs/transcriptPath and leave zero .tmp files.
+        errors = []
+        barrier = threading.Barrier(8)
+        def worker(i):
+            try:
+                barrier.wait(timeout=5)
+                for step in range(2):
+                    hook_bridge.process_payload(
+                        {"hookEventName": "PostToolUse", "conversationId": CHAT, "toolCall": {"name": "run_command", "args": {"toolSummary": f"并发{i}_{step}"}}},
+                        state_dir=sd, now=220.0 + i * 0.01 + step * 0.1,
+                    )
+            except Exception as exc:
+                errors.append(exc)
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        final_rec = json.loads((sd / f"{CHAT}.json").read_text(encoding="utf-8"))
+        self.assertEqual(final_rec["firstSeenTs"], 190.0)
+        self.assertEqual(final_rec["transcriptPath"], str(tf))
+        self.assertEqual(list(sd.glob("*.tmp")), [])
+
 
 class Lifecycle(unittest.TestCase):
     def setUp(self):
@@ -451,7 +558,7 @@ class Lifecycle(unittest.TestCase):
         (sd / f"{w3}.json").write_text(json.dumps({"conversationId": w3, "status": "running", "ts": now, "firstSeenTs": now - 70, "toolHint": "做核验"}), encoding="utf-8")
         (sd / f"{other}.json").write_text(json.dumps({"conversationId": other, "status": "running", "ts": now, "firstSeenTs": now - 60, "toolHint": "别的对话"}), encoding="utf-8")
         db = self._make_summaries_db([
-            (root, "蜂群示例任务", "", "", "", "CASCADE_RUN_STATUS_IDLE", 1),
+            (root, "蜂群示例任务", "", "", "", "CASCADE_RUN_STATUS_IDLE", 0),
             (w1, "", "", "worker-a", root, "CASCADE_RUN_STATUS_IDLE", 0),
             (w2, "", "", "worker-b", root, "CASCADE_RUN_STATUS_RUNNING", 1),
             (w3, "", "", "worker-c", w2, "CASCADE_RUN_STATUS_RUNNING", 1),
@@ -477,18 +584,244 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(panel.select_member_index(g2.members, root, -1), 3)
         self.assertEqual(panel.select_member_index(g2.members, w3, 1), 0)
 
-        # During final fadeout (all done, one member within FINISH_HOLD), siblings remain browsable (no sudden jump).
+        # During final fadeout (all done, DB reports not_fully_idle=0, one member within FINISH_HOLD), siblings remain browsable.
         for cid, done_at in ((w2, now - 10), (w3, now + 4)):
             rec = json.loads((sd / f"{cid}.json").read_text(encoding="utf-8"))
             rec["status"] = "done"
             rec["doneAt"] = done_at
             rec["ts"] = done_at
             (sd / f"{cid}.json").write_text(json.dumps(rec), encoding="utf-8")
-        g_fade = ts.load_active_group(state_dir=sd, now=now + 6, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann)
+        db_fade = self._make_summaries_db([
+            (root, "蜂群示例任务", "", "", "", "CASCADE_RUN_STATUS_IDLE", 0),
+            (w1, "", "", "worker-a", root, "CASCADE_RUN_STATUS_IDLE", 0),
+            (w2, "", "", "worker-b", root, "CASCADE_RUN_STATUS_IDLE", 0),
+            (w3, "", "", "worker-c", w2, "CASCADE_RUN_STATUS_IDLE", 0),
+            (other, "无关对话", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+        ], filename="conversation_summaries_fade.db")
+        g_fade = ts.load_active_group(state_dir=sd, now=now + 6, window_title="蜂群示例任务 - te...", db_path=db_fade, annotations_dir=ann)
         self.assertIsNotNone(g_fade)
         self.assertTrue(g_fade.all_done)
         self.assertEqual(len(g_fade.members), 4)
-        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now + 10, window_title="蜂群示例任务 - te...", db_path=db, annotations_dir=ann))
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now + 10, window_title="蜂群示例任务 - te...", db_path=db_fade, annotations_dir=ann))
+
+    def test_waiting_background_task_stays_visible_and_respects_task_logs(self):
+        now = 2_000_000_000.0
+        logs_dir = self.dir / ".system_generated" / "logs"
+        tasks_dir = self.dir / ".system_generated" / "tasks"
+        logs_dir.mkdir(parents=True)
+        tasks_dir.mkdir(parents=True)
+
+        # 1. Stop/done + not_fully_idle=True + unfinished steps (4 done / 1 in_progress / 1 pending) stays waiting_bg past FINISH_HOLD.
+        tf_partial = logs_dir / "transcript_partial.jsonl"
+        tf_partial.write_text(json.dumps({"tool_calls": [{"name": "update_steps", "args": {"steps": [
+            {"title": "步骤一", "status": "done"},
+            {"title": "步骤二", "status": "done"},
+            {"title": "步骤三", "status": "done"},
+            {"title": "步骤四", "status": "done"},
+            {"title": "渲染视频", "status": "in_progress"},
+            {"title": "交付总结", "status": "pending"},
+        ]}}]}) + "\n", encoding="utf-8")
+        os.utime(tf_partial, (now, now))
+        s_wait = ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": now, "doneAt": now, "transcriptPath": str(tf_partial)},
+            now=now + 200,
+            not_fully_idle=True,
+        )
+        self.assertIsNotNone(s_wait)
+        self.assertFalse(s_wait.done)
+        self.assertTrue(s_wait.waiting)
+        self.assertEqual(s_wait.source, "waiting_bg")
+        self.assertEqual(s_wait.counter_text, "4 / 6")
+        self.assertEqual(s_wait.rows[4], ("渲染视频 · 等待后台", "waiting"))
+        self.assertEqual(s_wait.rows[5], ("交付总结", "pending"))
+
+        # 2. Stop/done + not_fully_idle=True + no steps shows waiting_bg with "等待中".
+        s_nosteps = ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": now, "doneAt": now, "toolHint": "执行命令 · 渲染"},
+            now=now + 200,
+            not_fully_idle=True,
+        )
+        self.assertIsNotNone(s_nosteps)
+        self.assertFalse(s_nosteps.done)
+        self.assertTrue(s_nosteps.waiting)
+        self.assertEqual(s_nosteps.source, "waiting_bg")
+        self.assertEqual(s_nosteps.counter_text, "等待中")
+        self.assertTrue(s_nosteps.rows[0][0].endswith("等待后台"))
+        self.assertEqual(s_nosteps.rows[0][1], "waiting")
+
+        # 3. Stop/done + not_fully_idle=True + all completed steps still exits after FINISH_HOLD.
+        tf_done = logs_dir / "transcript_done.jsonl"
+        tf_done.write_text(json.dumps({"tool_calls": [{"name": "update_steps", "args": {"steps": [
+            {"title": "步骤一", "status": "done"},
+            {"title": "步骤二", "status": "done"},
+        ]}}]}) + "\n", encoding="utf-8")
+        os.utime(tf_done, (now, now))
+        self.assertIsNone(ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": now, "doneAt": now, "transcriptPath": str(tf_done)},
+            now=now + config_paths.FINISH_HOLD + 1.0,
+            not_fully_idle=True,
+        ))
+
+        # 4. Stop/done + not_fully_idle=False follows normal FINISH_HOLD fade-out/exit.
+        s_idle_hold = ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": now, "doneAt": now, "transcriptPath": str(tf_partial)},
+            now=now + 1.0,
+            not_fully_idle=False,
+        )
+        self.assertIsNotNone(s_idle_hold)
+        self.assertTrue(s_idle_hold.done)
+        self.assertIsNone(ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": now, "doneAt": now, "transcriptPath": str(tf_partial)},
+            now=now + config_paths.FINISH_HOLD + 1.0,
+            not_fully_idle=False,
+        ))
+
+        # 5. Sibling tasks/*.log mtime refreshes last_signal past EXPIRE; stale logs still expire.
+        task_log = tasks_dir / "task-1.log"
+        task_log.write_text("rendering", encoding="utf-8")
+        old_stop = now - config_paths.EXPIRE - 120.0
+        os.utime(tf_partial, (old_stop, old_stop))
+        os.utime(task_log, (now - 10.0, now - 10.0))
+        s_bg_alive = ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": old_stop, "doneAt": old_stop, "transcriptPath": str(tf_partial)},
+            now=now,
+            not_fully_idle=True,
+        )
+        self.assertIsNotNone(s_bg_alive)
+        self.assertEqual(s_bg_alive.source, "waiting_bg")
+        self.assertAlmostEqual(s_bg_alive.updated_at, now - 10.0, places=2)
+
+        stale_log_ts = now - config_paths.EXPIRE - 30.0
+        os.utime(task_log, (stale_log_ts, stale_log_ts))
+        self.assertIsNone(ts.build_snapshot(
+            {"conversationId": CHAT, "status": "done", "ts": old_stop, "doneAt": old_stop, "transcriptPath": str(tf_partial)},
+            now=now,
+            not_fully_idle=True,
+        ))
+
+    def test_inactive_root_prefix_truncation_collision_and_pbtxt_invalidation(self):
+        sd = self.dir / "state_prefix"
+        sd.mkdir()
+        ann = self.dir / "ann_prefix"
+        ann.mkdir()
+        now = time.time()
+        chat_a = "30000000-0000-4000-8000-000000000001"
+        chat_b = "30000000-0000-4000-8000-000000000002"
+        chat_c = "30000000-0000-4000-8000-000000000003"
+        chat_d = "30000000-0000-4000-8000-000000000004"
+        # Only chat_a and chat_c have active state files; chat_b and chat_d are inactive.
+        (sd / f"{chat_a}.json").write_text(json.dumps({"conversationId": chat_a, "status": "running", "ts": now, "toolHint": "任务A"}), encoding="utf-8")
+        (sd / f"{chat_c}.json").write_text(json.dumps({"conversationId": chat_c, "status": "running", "ts": now, "toolHint": "任务C"}), encoding="utf-8")
+        db = self._make_summaries_db([
+            (chat_a, "Fix Authentication Token Refresh Flow", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+            (chat_b, "Fix Authentication Token Refresh Bug", "", "", "", "CASCADE_RUN_STATUS_IDLE", 0),
+            (chat_c, "Fix Login", "", "", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+            (chat_d, "Fix Login - Part 2", "", "", "", "CASCADE_RUN_STATUS_IDLE", 0),
+        ], filename="summaries_prefix.db")
+
+        # 28-char truncated title matches both active A and inactive B -> must fail closed.
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now, window_title="Fix Authentication Token Ref...", db_path=db, annotations_dir=ann))
+        # Prefix " - " collision between active C and inactive D -> must fail closed.
+        self.assertIsNone(ts.load_active_group(state_dir=sd, now=now, window_title="Fix Login - Part 2", db_path=db, annotations_dir=ann))
+        # Unique exact title of active A still matches.
+        g_a = ts.load_active_group(state_dir=sd, now=now, window_title="Fix Authentication Token Refresh Flow", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g_a)
+        self.assertEqual(g_a.root_id, chat_a)
+
+        # In-place .pbtxt update invalidates _META_CACHE without touching DB/WAL.
+        pb = ann / f"{chat_a}.pbtxt"
+        pb.write_text('title:"Unique Renamed Title A"', encoding="utf-8")
+        os.utime(pb, (now + 10, now + 10))
+        g_ren = ts.load_active_group(state_dir=sd, now=now, window_title="Unique Renamed Title A", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g_ren)
+        self.assertEqual(g_ren.root_id, chat_a)
+        pb.write_text('title:"Second Renamed Title A"', encoding="utf-8")
+        os.utime(pb, (now + 20, now + 20))
+        g_ren2 = ts.load_active_group(state_dir=sd, now=now, window_title="Second Renamed Title A", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g_ren2)
+        self.assertEqual(g_ren2.root_id, chat_a)
+
+    def test_db_lock_fallback_and_conversation_parents_table(self):
+        import sqlite3
+        from unittest.mock import patch
+
+        ann = self.dir / "ann_db"
+        ann.mkdir()
+        root = "40000000-0000-4000-8000-000000000001"
+        child = "40000000-0000-4000-8000-000000000002"
+        db = self.dir / "summaries_parents.db"
+        con = sqlite3.connect(db)
+        try:
+            con.execute(
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, "
+                "agent_name TEXT, parent_conversation_id TEXT, status TEXT, not_fully_idle INTEGER)"
+            )
+            con.execute("CREATE TABLE conversation_parents (conversation_id TEXT, parent_id TEXT)")
+            con.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                (root, "Parent Via Table", "", "", "", "CASCADE_RUN_STATUS_IDLE", 1),
+                (child, "", "", "child-w", "", "CASCADE_RUN_STATUS_RUNNING", 1),
+            ])
+            con.execute("INSERT INTO conversation_parents VALUES (?, ?)", (child, root))
+            con.commit()
+        finally:
+            con.close()
+
+        # Passing only child resolves parent via conversation_parents BEFORE ancestor walk.
+        idx = ts.load_conversation_index(db_path=db, annotations_dir=ann, cids=(child,))
+        self.assertIn(root, idx)
+        self.assertEqual(idx[child].parent_id, root)
+        self.assertEqual(ts.resolve_root_id(child, idx), root)
+
+        # Transient SQLite lock timeout returns cached index instead of empty dict.
+        os.utime(db, (time.time() + 30, time.time() + 30))
+        with patch.object(ts.sqlite3, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+            fallback = ts.load_conversation_index(db_path=db, annotations_dir=ann, cids=(child,))
+        self.assertIn(root, fallback)
+        self.assertEqual(fallback[child].parent_id, root)
+
+    def test_stale_running_not_revived_and_active_group_keeps_old_done(self):
+        sd = self.dir / "state_stale"
+        sd.mkdir()
+        ann = self.dir / "ann_stale"
+        ann.mkdir()
+        now = time.time()
+        root = "50000000-0000-4000-8000-000000000001"
+        w_live = "50000000-0000-4000-8000-000000000002"
+        w_dead_run = "50000000-0000-4000-8000-000000000003"
+        dead_solo = "50000000-0000-4000-8000-000000000099"
+        old_done_path = sd / f"{root}.json"
+        dead_solo_path = sd / f"{dead_solo}.json"
+
+        old_ts = now - config_paths.EXPIRE * 2 - 120
+        old_done_path.write_text(json.dumps({"conversationId": root, "status": "done", "doneAt": old_ts, "ts": old_ts, "firstSeenTs": old_ts - 20, "toolHint": "主控完成"}), encoding="utf-8")
+        (sd / f"{w_live}.json").write_text(json.dumps({"conversationId": w_live, "status": "running", "ts": now, "firstSeenTs": old_ts - 10, "toolHint": "活跃"}), encoding="utf-8")
+        (sd / f"{w_dead_run}.json").write_text(json.dumps({"conversationId": w_dead_run, "status": "running", "ts": now - config_paths.EXPIRE - 60, "firstSeenTs": old_ts - 5, "toolHint": "卡死"}), encoding="utf-8")
+        dead_solo_path.write_text(json.dumps({"conversationId": dead_solo, "status": "done", "doneAt": old_ts, "ts": old_ts, "firstSeenTs": old_ts, "toolHint": "旧死组"}), encoding="utf-8")
+
+        db = self._make_summaries_db([
+            (root, "Long Swarm Run", "", "", "", "CASCADE_RUN_STATUS_IDLE", 1),
+            (w_live, "", "", "live", root, "CASCADE_RUN_STATUS_RUNNING", 1),
+            (w_dead_run, "", "", "dead-run", root, "CASCADE_RUN_STATUS_IDLE", 0),
+            (dead_solo, "Dead Solo Run", "", "", "", "CASCADE_RUN_STATUS_IDLE", 0),
+        ], filename="summaries_stale.db")
+
+        g = ts.load_active_group(state_dir=sd, now=now, window_title="Long Swarm Run", db_path=db, annotations_dir=ann)
+        self.assertIsNotNone(g)
+        ids = [m.conversation_id for m in g.members]
+        self.assertIn(root, ids)
+        self.assertIn(w_live, ids)
+        self.assertNotIn(w_dead_run, ids)
+        self.assertEqual(g.active_count, 1)
+        # Active group retains old done member file; dead solo group is pruned.
+        self.assertTrue(old_done_path.exists())
+        self.assertFalse(dead_solo_path.exists())
+
+        # Dirty numeric fields in state json do not crash build_snapshot / load_active_group.
+        dirty = "50000000-0000-4000-8000-0000000000aa"
+        (sd / f"{dirty}.json").write_text(json.dumps({"conversationId": dirty, "status": "running", "ts": "oops", "doneAt": True, "firstSeenTs": "nan"}), encoding="utf-8")
+        self.assertIsNone(ts.build_snapshot({"conversationId": dirty, "status": "running", "ts": "oops", "doneAt": True}, now=now))
+        self.assertIsNotNone(ts.load_active_group(state_dir=sd, now=now, window_title="Long Swarm Run", db_path=db, annotations_dir=ann))
 
 
 class Display(unittest.TestCase):
@@ -526,6 +859,228 @@ class Display(unittest.TestCase):
         # Opening a right-pane WebView/Artifact document suppresses the rail card.
         with_doc = controls + [(50030, (1816, 165, 2549, 1517), "RootWebArea", "", "document", "")]
         self.assertIsNone(placement._find_overview_rail(window, CHAT, with_doc, 1.5, placement.DEFAULT_ANCHORS))
+
+        # Antigravity 2.0 floating Overview popover (role="dialog", name="Overview") is recognized and not self-blocked.
+        pop_win = (1001, 2002, 1, 0, 2558, 1503, 192)
+        pop_controls = [
+            (50032, (1880, 116, 2520, 710), "", "animate-overview-panel origin-top-right absolute top-2 right-2", "dialog", "Overview"),
+            (50020, (1906, 135, 2014, 165), "", "", "description", "Overview"),
+            (50000, (1890, 176, 2510, 240), "", "", "button", "Files"),
+            (50000, (1890, 242, 2510, 306), "", "", "button", "Browser"),
+            (50000, (1890, 456, 2510, 504), "", "", "button", "Uploads 3"),
+        ]
+        self.assertTrue(placement._is_overview_dialog(pop_controls[0], pop_win, 2.0))
+        pop_spot = placement._find_overview_rail(pop_win, CHAT, pop_controls, 2.0, placement.DEFAULT_ANCHORS, editor_box=(772, 1302, 2288, 1382))
+        self.assertIsNotNone(pop_spot)
+        self.assertEqual(pop_spot.form, "rail")
+        self.assertTrue(pop_spot.anchor_top)
+        self.assertEqual(pop_spot.center, (1880 + 2520) // 2)
+        self.assertEqual(pop_spot.base, 710 + 24)
+        self.assertEqual(pop_spot.width, 320)
+        self.assertEqual(pop_spot.maximum, (1302 - 24 - 734) // 2)
+        # Real modal dialogs (e.g., Settings) are NOT treated as Overview panel.
+        settings_dlg = (50032, (257, 150, 2305, 1354), "", "agy-dialog settings-modal-container", "dialog", "")
+        self.assertFalse(placement._is_overview_dialog(settings_dlg, pop_win, 2.0))
+        self.assertIsNone(placement._find_overview_rail(pop_win, CHAT, pop_controls + [settings_dlg], 2.0, placement.DEFAULT_ANCHORS))
+
+    def test_overview_bounds_degrade_to_strip_and_modal_blocks(self):
+        from unittest.mock import patch
+
+        win = (1, 2, 0, 0, 1000, 900, 96)
+        ed = (50003, (100, 760, 900, 820), "", "rounded-md cursor-text", "combobox", "")
+        decoy = (50003, (100, 520, 400, 560), "", "dropdown-select", "combobox", "")
+        b1 = (50000, (100, 830, 180, 860), "", "btn", "button", "")
+        b2 = (50000, (820, 830, 900, 860), "", "btn", "button", "")
+
+        # Narrow, slide-in, tall, and tiny Overview popovers degrade to strip instead of hiding everything.
+        for label, box in (
+            ("narrow", (500, 60, 990, 400)),
+            ("slide_in", (700, 60, 1080, 400)),
+            ("tall", (560, 60, 990, 850)),
+            ("tiny_anim", (700, 60, 800, 100)),
+        ):
+            ov = (50032, box, "", "animate-overview-panel", "dialog", "Overview")
+            inner_ov = (50020, (box[0] + 10, box[1] + 10, box[0] + 90, box[1] + 30), "", "", "heading", "Overview")
+            controls = [ov, inner_ov, ed, decoy, b1, b2]
+            self.assertTrue(placement._is_overview_identity(ov), label)
+            self.assertFalse(placement._is_overview_dialog(ov, win, 1.0), label)
+            self.assertIsNone(placement._find_overview_rail(win, CHAT, controls, 1.0, placement.DEFAULT_ANCHORS, ed), label)
+            with patch.object(placement, "find_controls", return_value=controls):
+                spot = placement.locate(None, win, CHAT, placement.DEFAULT_ANCHORS)
+            self.assertIsNotNone(spot, label)
+            self.assertEqual(spot.form, "strip", label)
+
+        # Two simultaneous Overview dialogs during cross-fade also degrade cleanly to strip.
+        ov1 = (50032, (620, 60, 990, 420), "", "animate-overview-panel", "dialog", "Overview")
+        ov2 = (50032, (640, 60, 990, 400), "", "animate-overview-panel", "dialog", "Overview")
+        with patch.object(placement, "find_controls", return_value=[ov1, ov2, ed, b1, b2]):
+            spot_dual = placement.locate(None, win, CHAT, placement.DEFAULT_ANCHORS)
+        self.assertIsNotNone(spot_dual)
+        self.assertEqual(spot_dual.form, "strip")
+
+        # Real modal dialogs and alertdialog (even named Overview) STILL block.
+        settings = (50032, (100, 100, 900, 800), "", "agy-dialog settings-modal-container", "dialog", "")
+        alert = (50032, (200, 200, 600, 400), "", "", "alertdialog", "Overview")
+        for blocker in (settings, alert):
+            with patch.object(placement, "find_controls", return_value=[ov1, ed, b1, b2, blocker]):
+                self.assertIsNone(placement.locate(None, win, CHAT, placement.DEFAULT_ANCHORS))
+
+        # Multiple comboboxes disambiguate editor_box using composer_class_substrings.
+        captured = {}
+        orig_rail = placement._find_overview_rail
+        def spy_rail(window, thread, controls, scale, cfg, editor_box=None):
+            captured["editor_box"] = editor_box
+            return orig_rail(window, thread, controls, scale, cfg, editor_box)
+        with patch.object(placement, "find_controls", return_value=[ov1, ed, decoy, b1, b2]), patch.object(placement, "_find_overview_rail", side_effect=spy_rail):
+            placement.locate(None, win, CHAT, placement.DEFAULT_ANCHORS)
+        self.assertEqual(captured["editor_box"], ed[1])
+
+    def test_locator_thread_safety_pinned_survival_popup_reuse_and_clickzone(self):
+        import contextlib
+        import threading
+        from unittest.mock import patch
+
+        win = (1, 2, 0, 0, 1000, 900, 96)
+        cfg_a = dict(placement.DEFAULT_ANCHORS, mode="auto")
+        cfg_b = dict(placement.DEFAULT_ANCHORS, mode="strip_only")
+
+        # 1. Real Locator thread: cross-root_id and cross-cfg submit clears answer and resets misses.
+        evt = threading.Event()
+        with patch.object(panel, "automation", side_effect=lambda: contextlib.nullcontext(None)), \
+             patch.object(panel, "get_foreground", return_value=1), \
+             patch.object(panel, "locate", return_value=placement.Place(CHAT, 500, 500, 300, 26, 1.0, "strip")):
+            loc = panel.Locator(evt.set)
+            try:
+                loc.submit((win, CHAT, cfg_a))
+                deadline = time.monotonic() + 2.0
+                while loc.current_answer() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIsNotNone(loc.current_answer())
+                with loc._lock:
+                    loc.misses = 1
+                loc.submit((win, OTHER, cfg_a))
+                self.assertIsNone(loc.current_answer())
+                with loc._lock:
+                    self.assertEqual(loc.misses, 0)
+                with loc._lock:
+                    loc.answer = ((win, OTHER, cfg_a), time.monotonic(), placement.Place(OTHER, 500, 500, 300, 26, 1.0, "strip"))
+                    loc.misses = 1
+                loc.submit((win, OTHER, cfg_b))
+                self.assertIsNone(loc.current_answer())
+                with loc._lock:
+                    self.assertEqual(loc.misses, 0)
+            finally:
+                loc.close()
+
+        # 2. run_daemon preserves pinned[root_id] across transient member disappearance.
+        w1 = "00000000-0000-4000-8000-000000000010"
+        snap_root = ts.ConversationSnapshot(CHAT, (("主任务", "running"),), False, False, 1.0, None, "steps", "0 / 1")
+        snap_w1 = ts.ConversationSnapshot(w1, (("子任务", "running"),), False, False, 1.0, None, "steps", "0 / 1")
+        m_root = ts.ConversationMember(CHAT, "主控", True, snap_root, 1.0)
+        m_w1 = ts.ConversationMember(w1, "worker-1", False, snap_w1, 2.0, "worker-1")
+        g_both = ts.ConversationGroup(CHAT, "Pin Test", (m_root, m_w1), 2, False, None, 2.0)
+        g_drop = ts.ConversationGroup(CHAT, "Pin Test", (m_root,), 1, False, None, 2.0)
+        groups = [g_both, g_both, g_drop, g_both]
+        drawn_members = []
+        tick = [0]
+        on_step_ref = [None]
+
+        class FakePopup:
+            def __init__(self, on_step=None):
+                on_step_ref[0] = on_step
+                self.picture = type("Pic", (), {"active": None, "arrivals": []})()
+                self.alpha = 255
+            def pump(self):
+                if tick[0] == 1 and on_step_ref[0]:
+                    on_step_ref[0](1)
+            def draw(self, place, *args, **kwargs):
+                drawn_members.append(place.thread)
+            def hide(self):
+                pass
+            def close(self):
+                pass
+
+        class FakeLocator:
+            def __init__(self, _notify):
+                self._job = None
+            def submit(self, job):
+                self._job = job
+            def current_answer(self):
+                if not self._job:
+                    return None
+                return (self._job, time.monotonic(), placement.Place(self._job[1], 500, 500, 300, 26, 1.0, "strip"))
+            def close(self):
+                pass
+
+        def next_group(now=None, window_title=None):
+            return groups[min(tick[0], len(groups) - 1)]
+
+        def stop_after_four(_h, _ms):
+            tick[0] += 1
+            if tick[0] >= 4:
+                raise KeyboardInterrupt()
+            return 0
+
+        with tempfile.TemporaryDirectory(prefix="agy-pin-test-") as td, \
+             patch.object(panel, "DATA_DIR", Path(td)), \
+             patch.object(panel, "OVERLAY_MUTEX", rf"Local\AntigravityTaskPanel.PinTest.{os.getpid()}"), \
+             patch.object(panel, "WAKE_EVENT", rf"Local\AntigravityTaskPanel.PinWake.{os.getpid()}"), \
+             patch.object(panel, "load_anchors", return_value=cfg_a), \
+             patch.object(panel, "get_foreground", return_value=1), \
+             patch.object(panel, "desktop_window", return_value=win), \
+             patch.object(panel, "window_title", return_value="Pin Test"), \
+             patch.object(panel, "load_active_group", side_effect=next_group), \
+             patch.object(panel, "Popup", FakePopup), \
+             patch.object(panel, "Locator", FakeLocator), \
+             patch.object(panel, "wait_single", side_effect=stop_after_four):
+            self.assertEqual(panel.run_daemon(), 0)
+        self.assertEqual(drawn_members, [CHAT, w1, CHAT, w1])
+
+        # 3. ClickZone ignores orphaned WM_LBUTTONUP and clears press on WM_MOUSELEAVE.
+        hits = []
+        panel._CLICK_ZONES[999] = hits.append
+        panel._PRESSED_ZONES.clear()
+        try:
+            panel._click_zone_proc(999, 0x0202, 0, 0)
+            self.assertEqual(hits, [])
+            panel._click_zone_proc(999, 0x0201, 0, 0)
+            panel._click_zone_proc(999, 0x02A3, 0, 0)
+            panel._click_zone_proc(999, 0x0202, 0, 0)
+            self.assertEqual(hits, [])
+            panel._click_zone_proc(999, 0x0201, 0, 0)
+            panel._click_zone_proc(999, 0x0202, 0, 0)
+            self.assertEqual(hits, [0])
+        finally:
+            panel._CLICK_ZONES.pop(999, None)
+            panel._PRESSED_ZONES.discard(999)
+
+        # 4. Popup reuses Surface on harmless maximum change, throttles arrivals at 1/48s, keeps animation across member_pos change, hides ClickZones at leaving=0.
+        pop = panel.Popup(on_step=lambda _d: None)
+        try:
+            t0 = time.monotonic()
+            pl = placement.Place(CHAT, 400, 400, 320, 300, 1.0, "rail", True)
+            r0 = (("步骤一", "running"),)
+            r1 = (("步骤一", "completed"),)
+            pop.draw(pl, r0, t0, 1.0, False, "0 / 1", "主控", (1, 2))
+            pic0 = pop.picture
+            pop.draw(placement.Place(CHAT, 400, 400, 320, 260, 1.0, "rail", True), r0, t0 + 0.20, 1.0, False, "0 / 1", "主控", (1, 2))
+            self.assertIs(pop.picture, pic0)
+            self.assertEqual(pop.alpha, 255)
+            pop.draw(pl, r1, t0 + 0.25, 1.0, False, "1 / 1", "主控", (1, 2))
+            self.assertTrue(pop.picture.arrivals)
+            self.assertEqual(pop.changed, t0 + 0.25)
+            with patch.object(panel, "update_layered", side_effect=AssertionError("should throttle")):
+                pop.draw(pl, r1, t0 + 0.26, 1.0, False, "1 / 1", "主控", (1, 2))
+            pop.draw(pl, r1, t0 + 0.29, 1.0, False, "1 / 1", "主控", (1, 3))
+            self.assertTrue(pop.picture.arrivals)
+            self.assertEqual(pop.changed, t0 + 0.25)
+            pop.draw(pl, r1, t0 + 0.50, 1.0, False, "1 / 1", "主控", (1, 3))
+            self.assertFalse(pop.picture.arrivals)
+            pop.draw(pl, r1, t0 + 0.55, 0.0, False, "1 / 1", "主控", (1, 3))
+            self.assertFalse(pop.prev_zone.shown)
+            self.assertFalse(pop.next_zone.shown)
+        finally:
+            pop.close()
 
     def test_composer_toolbar_gap_and_edge_cases(self):
         window = (1001, 2002, 0, 0, 2560, 1528, 144)
