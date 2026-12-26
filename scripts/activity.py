@@ -113,6 +113,10 @@ def stamp(path):
     return (info.st_mtime_ns, info.st_size, info.st_ino)
 
 
+class StateChanged(OSError):
+    """The host updated its desktop state while a read was in progress."""
+
+
 @lru_cache(maxsize=1)
 def _navigation(file, revision):
     import sqlite3
@@ -126,17 +130,24 @@ def _navigation(file, revision):
     finally:
         db.close()
     if stamp(file) != revision:
-        raise OSError("Navigation changed")
+        raise StateChanged("Navigation changed")
     return result
 
 
 def navigation():
     """Cache identifiers only until the desktop state changes. Ignore stale snapshots."""
     file = HOME / ".codex-global-state.sqlite"
-    if Path(str(file) + "-wal").exists():
-        if Path(str(file) + "-wal").stat().st_size > 32:
-            raise OSError("Unexpected pending route journal")
-    return _navigation(file, stamp(file))
+    journal = Path(str(file) + "-wal")
+    for attempt in range(2):
+        try:
+            if journal.exists() and journal.stat().st_size > 32:
+                raise OSError("Unexpected pending route journal")
+            return _navigation(file, stamp(file))
+        except StateChanged:
+            # A concurrent settings write can coincide with the first read.
+            # Verify a fresh snapshot once before treating the route as unavailable.
+            if attempt:
+                raise
 
 
 def window_routes():

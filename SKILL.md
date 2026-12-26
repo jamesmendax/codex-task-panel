@@ -2,7 +2,7 @@
 name: live-task-progress
 description: Show live steps in Codex Task Panel on Windows for user-facing tool work. Start one temporary panel for the task and finish or clear it before replying. Skip chat-only answers, internal subagents and opted-out users.
 metadata:
-  version: "2.0.0"
+  version: "2.0.1"
 ---
 
 # Live task progress
@@ -25,7 +25,7 @@ const panel = await tools.exec_command({
   sandbox_permissions:"require_escalated",
   justification:"Allow the temporary task panel to appear in the Windows desktop app for this task?"
 })
-if (panel.session_id && panel.output.includes("ready 2.0.0")) {
+if (panel.session_id && panel.output.includes("ready 2.0.1")) {
   store("panelSession",panel.session_id)
   const result = await tools.write_stdin({session_id:panel.session_id,chars:JSON.stringify({steps})+"\r",yield_time_ms:350})
   text(result.output)

@@ -3,7 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import threading
 import time
-from contextlib import suppress
+import sqlite3
 from collections import Counter
 
 from accessibility import automation
@@ -12,6 +12,11 @@ from codex_window import api, user, pointer, uint, dword, ref, integer, get_fore
 from placement import locate
 
 
+# Separate the slow accessibility scan from the cheap route and focus checks.
+ROUTE_INTERVAL = .10
+POLL_INTERVAL = .30
+MAX_LOCATION_AGE = 2.0
+RETRY_INTERVAL = .10
 
 class Blend(c.Structure):
     _fields_ = [(name, c.c_ubyte) for name in ("op", "flags", "alpha", "format")]
@@ -54,7 +59,7 @@ class Popup:
         self.shown = False
         self.picture = self.key = self.position = None
         self.message = w.MSG()
-        self.birth = self.changed = self.last_frame = 0
+        self.changed = self.last_frame = 0
         self.alpha = 0
         self.frames = 0
 
@@ -90,11 +95,9 @@ class Popup:
             self.picture = new_image
             self.key = key
             self.changed = now
-            if not self.shown:
-                self.birth = now
         picture = self.picture
         s = picture.surface
-        opacity = max(0, min(1, (now-self.birth)/.14, leaving))
+        opacity = max(0, min(1, leaving))
         amount = round(255 * (1 - (1-opacity)**2))
         x = round(place.center-s.w/2)
         y = round(place.base-s.h+PAD*place.scale)
@@ -169,6 +172,30 @@ class Locator:
         self.wake.set()
         self.worker.join(.4)
 
+    def sample(self, client, job):
+        """Keep a previous result during a retry, without renewing its expiry."""
+        window, thread = job
+        started = time.monotonic()
+        place = None
+        if get_foreground() == window[0]:
+            try:
+                place = locate(client, window, (thread,))
+                if (desktop_window(get_foreground()) != window or
+                        (place and thread not in window_routes())):
+                    place = None
+            except (OSError, RuntimeError, ValueError, sqlite3.Error, c.ArgumentError):
+                return "retry"
+        if job is not self.request:
+            return "changed"
+        now = time.monotonic()
+        if now - started >= MAX_LOCATION_AGE:
+            place = None
+        previous = self.answer
+        self.answer = (job, now, place)
+        if not previous or previous[2] != place:
+            self.changed.set()
+        return "visible" if place else "hidden"
+
     def run(self):
         failures = 0
         try:
@@ -179,24 +206,18 @@ class Locator:
                     if not job:
                         self.wake.wait(1)
                         continue
-                    window, thread = job
-                    place = None
-                    if get_foreground() == window[0]:
-                        with suppress(OSError, RuntimeError, ValueError, c.ArgumentError):
-                            place = locate(client, window, (thread,))
-                            if (desktop_window(get_foreground()) != window or
-                                    (place and thread not in window_routes())):
-                                place = None
-                    if job != self.request:
+                    outcome = self.sample(client, job)
+                    if outcome == "changed":
                         continue
-                    previous = self.answer
-                    self.answer = (job, time.monotonic(), place)
-                    if not previous or previous[2] != place:
-                        self.changed.set()
-                    failures = 0 if place else min(6, failures + 1)
-                    self.wake.wait(.30 if place else min(1.2, .15 + failures * .20))
+                    if outcome == "visible":
+                        failures = 0
+                        delay = POLL_INTERVAL
+                    else:
+                        failures = min(6, failures + 1)
+                        delay = RETRY_INTERVAL if outcome == "retry" and failures < 3 else min(1.2, .15 + failures * .20)
+                    self.wake.wait(delay)
         except Exception:
-            # A changed accessibility tree must hide the panel, never pin stale geometry.
+            # A dead worker must not pin stale geometry.
             self.answer = None
             self.changed.set()
 
@@ -209,12 +230,14 @@ class Display:
         self.lease = Lease()
         self.retry = 0
         self.last_place = None
+        self.next_route_check = 0
 
     def hide(self):
         if self.popup:
             self.popup.hide()
         self.lease.close()
         self.last_place = None
+        self.next_route_check = 0
 
     def close(self):
         self.hide()
@@ -243,10 +266,22 @@ class Display:
         job = (window, task.update.thread)
         self.locator.submit(job)
         match = self.locator.answer
-        place = match[2] if match and match[0] == job and now - match[1] < .68 else None
+        # Do not time out between two otherwise healthy, slow accessibility scans.
+        # A confirmed negative match is still binding immediately.
+        place = match[2] if match and match[0] == job and now - match[1] < MAX_LOCATION_AGE else None
         if not place or place.thread != task.update.thread:
             self.hide()
             return .26
+        if now >= self.next_route_check:
+            try:
+                same_chat = task.update.thread in window_routes()
+            except (OSError, ValueError, sqlite3.Error):
+                same_chat = False
+            if not same_chat:
+                self.locator.submit(None)
+                self.hide()
+                return ROUTE_INTERVAL
+            self.next_route_check = now + ROUTE_INTERVAL
         rows = task.display(now, place.waiting)
         if not rows or get_foreground() != window[0]:
             self.hide()

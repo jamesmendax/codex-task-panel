@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).absolute().parent
@@ -17,9 +19,11 @@ sys.path.extend([str(ROOT), str(ROOT / "scripts")])
 import setup_panel as setup
 import activity
 import progress_session
+import panel
+import placement
 from activity import Activity, Update, clean_rows, decode, parse_routes
 from painting import Drawing, stop
-from placement import Anchor, rail, toolbar
+from placement import Anchor, Place, rail, toolbar
 
 CHAT = "00000000-0000-4000-8000-000000000001"
 OTHER = "00000000-0000-4000-8000-000000000002"
@@ -188,6 +192,17 @@ class Install(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=8), 0)
         self.assertIn(b"accepted 0/1", proc.stdout.read())
 
+    def test_changing_route_is_rechecked_and_never_assumed(self):
+        file = self.home / ".codex-global-state.sqlite"
+        file.touch()
+        stable = (frozenset({CHAT}), frozenset())
+        with patch.object(activity, "HOME", self.home):
+            with patch.object(activity, "_navigation", side_effect=[activity.StateChanged(), stable]):
+                self.assertEqual(activity.navigation(), stable)
+            with patch.object(activity, "_navigation", side_effect=activity.StateChanged()):
+                with self.assertRaises(activity.StateChanged):
+                    activity.navigation()
+
     def test_routes_refresh_when_data_changes(self):
         file = self.home / ".codex-global-state.sqlite"
         db = sqlite3.connect(file)
@@ -218,6 +233,155 @@ class Install(unittest.TestCase):
             f.write(event[45:]+b"\n")
         task.observe(2)
         self.assertTrue(task.expired(2))
+
+
+    def test_patch_upgrade_and_local_edit_guard(self):
+        setup.apply(setup.plan(self.home, self.user))
+        old_skill = self.skill.read_bytes().replace(b"2.0.1", b"2.0.0")
+        self.skill.write_bytes(old_skill)
+        module = self.skill.parent / "scripts" / "panel.py"
+        module.write_bytes(b"local modifications")
+        with self.assertRaises(ValueError):
+            setup.plan(self.home, self.user)
+        self.assertEqual(self.skill.read_bytes(), old_skill)
+        with patch.dict(setup.PREVIOUS_MODULES, {"panel.py":hashlib.sha256(b"previous\n").hexdigest()}):
+            module.write_bytes(b"previous\r\n")
+            setup.apply(setup.plan(self.home, self.user))
+        self.assertEqual(module.read_bytes(), (ROOT / "scripts" / "panel.py").read_bytes())
+        self.assertIn(b"ready 2.0.1", self.skill.read_bytes())
+
+
+class Stability(unittest.TestCase):
+    """Run the real decision loop with a deterministic clock and no visible windows."""
+    def setUp(self):
+        self.win = (123, 42, 0, 0, 1280, 800, 96)
+        self.spot = Place(CHAT, 640, 745, 260, 23, 1, False, "strip")
+        self.owner = CHAT
+        self.now = 0
+        self.task = SimpleNamespace(update=SimpleNamespace(thread=CHAT, done=False),
+                                    display=lambda now, waiting: (("Measured step", "running"),))
+        locator = panel.Locator.__new__(panel.Locator)
+        locator.request = locator.answer = None
+        locator.worker = SimpleNamespace(is_alive=lambda:True)
+        locator.wake = threading.Event()
+        locator.changed = threading.Event()
+        self.display = panel.Display(locator.changed)
+        self.display.locator = self.locator = locator
+        self.display.lease = SimpleNamespace(claim=lambda _:True, close=lambda:None)
+        self.draws = []
+        self.popup = SimpleNamespace(pump=lambda:None, alpha=255, shown=False,
+                                     picture=SimpleNamespace(arrivals=[], active=True))
+        def visibility(shown):
+            if self.popup.shown != shown:
+                self.draws.append(shown)
+                self.popup.shown = shown
+        self.popup.draw = lambda *a: visibility(True)
+        self.popup.hide = lambda: visibility(False)
+        patches = [patch.object(panel,"Popup",return_value=self.popup),
+                   patch.object(panel,"get_foreground",side_effect=lambda:self.win[0] if self.win else 0),
+                   patch.object(panel,"desktop_window",side_effect=lambda _:self.win),
+                   patch.object(panel,"window_routes",side_effect=lambda:{self.owner}),
+                   patch.object(panel.time,"monotonic",side_effect=lambda:self.now)]
+        for mock in patches:
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.locator.submit((self.win, CHAT))
+
+    def sample(self, result):
+        with patch.object(panel, "locate", side_effect=lambda *args:result):
+            self.locator.sample(None, self.locator.request)
+
+    def tick(self, now):
+        self.now = now
+        return self.display.tick(self.task, now)
+
+    def test_slow_position_checks_do_not_blink(self):
+        for i in range(180):
+            self.now = i / 20
+            if i % 21 == 0:
+                self.sample(self.spot)
+            self.tick(self.now)
+        self.assertEqual(self.draws, [True])
+
+    def test_error_then_recovery_does_not_reset_visibility(self):
+        self.sample(self.spot)
+        self.tick(0)
+        self.now = .89
+        with patch.object(panel,"locate",side_effect=OSError("Retry")):
+            self.assertEqual(self.locator.sample(None,self.locator.request),"retry")
+        self.tick(1.2)
+        self.sample(self.spot)
+        self.tick(1.3)
+        self.assertEqual(self.draws, [True])
+
+    def test_hung_probe_drops_and_does_not_revive_stale_location(self):
+        self.sample(self.spot)
+        self.tick(0)
+        self.tick(panel.MAX_LOCATION_AGE + .01)
+        self.assertEqual(self.draws, [True, False])
+        def slow(*args):
+            self.now += panel.MAX_LOCATION_AGE + .5
+            return self.spot
+        with patch.object(panel, "locate", side_effect=slow):
+            self.locator.sample(None,self.locator.request)
+        self.tick(self.now)
+        self.assertEqual(self.draws, [True, False])
+
+    def test_focus_loss_and_resized_window_hide_immediately(self):
+        self.sample(self.spot)
+        self.tick(0)
+        old = self.win
+        self.win = None
+        self.tick(.05)
+        self.assertIsNone(self.locator.answer)
+        self.win = old
+        self.tick(.11)
+        self.sample(self.spot)
+        self.tick(.13)
+        self.win = old[:-1]+(144,)
+        self.tick(.14)
+        self.assertEqual(self.draws, [True, False, True, False])
+
+    def test_chat_switch_invalidates_pending_answer(self):
+        self.sample(self.spot)
+        self.tick(0)
+        old_request=self.locator.request
+        self.owner=OTHER
+        self.tick(.11)
+        self.assertIsNone(self.locator.answer)
+        self.owner=CHAT
+        self.tick(.22)
+        with patch.object(panel, "locate", return_value=self.spot):
+            self.assertEqual(self.locator.sample(None, old_request), "changed")
+        self.assertIsNone(self.locator.answer)
+        self.assertEqual(self.draws, [True, False])
+
+    def test_menu_and_unmatched_document_cannot_use_last_location(self):
+        document = (50030, (0, 0, 1280, 800), "RootWebArea", "", "")
+        menu = (50000, (500, 650, 750, 780), "", "", "menu")
+        with patch.object(placement, "window_routes", return_value={CHAT}), \
+             patch.object(placement, "titles", return_value={CHAT: "Example"}), \
+             patch.object(placement, "summary_dock", return_value=self.spot) as dock:
+            for controls in ([document, menu], [menu], []):
+                with patch.object(placement, "find_controls", return_value=controls):
+                    self.assertIsNone(placement.locate(None, self.win, (CHAT,)))
+            dock.assert_not_called()
+
+    def test_confirmed_no_space_hides_without_grace(self):
+        self.sample(self.spot)
+        self.tick(0)
+        self.sample(None)
+        self.tick(.01)
+        self.assertEqual(self.draws, [True, False])
+
+    def test_sidebar_and_toolbar_replace_each_other_without_hiding(self):
+        self.sample(self.spot)
+        self.tick(0)
+        self.sample(self.spot._replace(form="rail", maximum=345))
+        self.tick(.4)
+        self.sample(self.spot)
+        self.tick(.8)
+        self.assertEqual(self.draws, [True])
 
 
 class Display(unittest.TestCase):
@@ -271,6 +435,25 @@ class Display(unittest.TestCase):
         self.assertEqual(spot.form, "strip")
         self.assertGreater(spot.base - spot.maximum, anchor.editor[3])
         self.assertIsNone(toolbar(anchor, bounds, bar + [(50000, (60, 460, 570, 488), "", "", "")]))
+
+    def test_redisplay_starts_at_full_opacity_and_finishes_with_a_fade(self):
+        place = Place(CHAT, 400, 500, 250, 23, 1, False, "strip")
+        with patch.object(panel, "create_window", return_value=1), \
+             patch.object(panel, "move", return_value=True), \
+             patch.object(panel, "show"), patch.object(panel, "destroy_window"), \
+             patch.object(panel, "update", return_value=True):
+            popup = panel.Popup()
+            try:
+                for now in (0, 1):
+                    popup.draw(place, (("Check", "running"),), now)
+                    self.assertEqual(popup.alpha, 255)
+                    popup.hide()
+                popup.draw(place, (("Check", "completed"),), 2, .5)
+                self.assertLess(popup.alpha, 255)
+                self.assertGreater(popup.alpha, 0)
+            finally:
+                popup.close()
+                stop()
 
     def test_native_rendering(self):
         rows = (("Read", "completed"), ("Test", "running"), ("Report", "pending"))

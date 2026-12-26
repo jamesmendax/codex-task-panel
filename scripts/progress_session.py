@@ -12,7 +12,7 @@ import queue
 import threading
 import time
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 LIMIT = 16384
 FIRST_FRAME_TIMEOUT = 90
 HERE = Path(__file__).absolute().parent

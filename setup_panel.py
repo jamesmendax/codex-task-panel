@@ -13,7 +13,7 @@ import tomllib
 
 ROOT = Path(__file__).absolute().parent
 SERVER = ROOT / "scripts" / "progress_session.py"
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 MODULES = ("accessibility", "activity", "codex_window", "painting", "panel", "placement", "progress_session")
 SKILL = "live-task-progress"
 LABEL = "Codex Task Panel"
@@ -27,6 +27,14 @@ Skip chat-only replies, internal subagents and requests to hide progress.
 Continue normally if the tool is unavailable. Never include sensitive details."""
 
 
+# Normalized hashes of the modules changed since the public 2.0.0 release.
+PREVIOUS_MODULES = {
+    "activity.py": "5485ca297805d5ee55929d2ac294014c4934cb34709b08b1c380422543d847a8",
+    "accessibility.py": "86041438059b0c6e24afd9cf479cbb78fe1ca953c03cd63c9a69ce5699473ed2",
+    "panel.py": "e06771726913a6d4ba96141de55f7e9e8e870a6ff34b184e33940090ee774e5d",
+    "placement.py": "5111815da711834dce0ac5ed65dfb6f0ff23ce4c50ce8179df55d22155b77fc5",
+    "progress_session.py": "cc8c68cb26fd0125f04967ffb480df3b5da91a24105ba01cdee22f29ac3a9141",
+}
 LEGACY_SKILL = "8e35c6e4e0091c5d562737bf472f75c7da23318fbcd314239463505c6be34875"
 POLICY = """## Live task progress
 
@@ -215,6 +223,9 @@ def plan(home, user, remove=False):
         if data != result:
             changes.append((dest, data, result))
     files = payload(home, folder)
+    # Only upgrade known release files. Never overwrite user edits.
+    previous_skill = files[skill].replace(VERSION.encode(), b"2.0.0")
+    upgrading = not remove and previous == previous_skill
     if folder.exists() and not existing and not remove and any(folder.iterdir()):
         raise ValueError(f"Another installation occupies {folder}")
     if not remove and (folder / "scripts").exists():
@@ -223,8 +234,14 @@ def plan(home, user, remove=False):
             raise ValueError("Unexpected file in the installed scripts directory.")
     for path, content in files.items():
         current = read(path)
-        if current is not None and not (path == skill and is_old) and current != content:
-            raise ValueError(f"Existing or edited file. Review {path}")
+        if current is not None and current != content:
+            compatible = (is_old or upgrading) and path == skill
+            if upgrading and path.parent == folder / "scripts":
+                normalized = current.replace(b"\r\n", b"\n")
+                compatible = (normalized == content.replace(b"\r\n", b"\n") or
+                              hashlib.sha256(normalized).hexdigest() == PREVIOUS_MODULES.get(path.name))
+            if not compatible:
+                raise ValueError(f"Existing or edited file. Review {path}")
         if current is not None and not existing:
             raise ValueError(f"Cannot verify ownership of {path}")
         next_data = None if remove else content

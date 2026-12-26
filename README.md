@@ -17,6 +17,10 @@ The Windows renderer draws both examples from the same four sample steps. They a
 
 </details>
 
+## What's new in 2.0.1
+
+The panel stays visible while Windows finishes a slow layout check. It still hides when you leave the app, switch chats, open a menu or run out of room. A stalled scan expires after two seconds. The installer can upgrade an unmodified 2.0.0 installation in place. Finish active tasks before updating so the next launch uses the new renderer.
+
 ## On-demand mode in 2.0
 
 The assistant launches one temporary Windows process for a task using local tools. It sends full snapshots over that process's input stream. The panel ends when the last check fades, the assistant clears the list, a matching cancellation is detected, or the input closes. Each new task starts a fresh process. No panel service, startup entry, scheduled task or network listener is installed.

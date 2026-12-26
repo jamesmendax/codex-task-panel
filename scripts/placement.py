@@ -1,7 +1,7 @@
 """Locate unused space in the desktop summary rail or the composer toolbar."""
 from collections import namedtuple
 from activity import titles, window_routes
-from accessibility import find_controls, interior
+from accessibility import choose_composer_group, find_controls, interior
 
 
 Place = namedtuple("Place", "thread center base width maximum scale waiting form", defaults=["rail"])
@@ -158,17 +158,21 @@ def available(client, window, anchor, controls):
             spot = rail(anchor, bounds, interior(client, hwnd, role, bounds))
             if spot:
                 return spot
-    groups = find_controls(client, hwnd, [(30101, "group")], limit=512, details=True)
-    boxes = [(d-a, (a, v, d, w)) for _, (a, v, d, w), _, _, role in groups
-             if role == "group" and x <= a <= l and r <= d <= x+width+1 and v <= t
-             and b+23*anchor.scale <= w <= y+height+1 and l-a <= 90*anchor.scale
-             and d-r <= 90*anchor.scale and t-v < 260*anchor.scale]
-    for _, box in sorted(boxes)[:2]:
-        place = toolbar(anchor, box, interior(client, hwnd, "group", box))
+
+    def matches(group):
+        a, v, d, w = group
+        return (x <= a <= l and r <= d <= x+width+1 and v <= t
+                and b+23*anchor.scale <= w <= y+height+1 and l-a <= 90*anchor.scale
+                and d-r <= 90*anchor.scale and t-v < 260*anchor.scale)
+
+    def choose(box, items):
+        place = toolbar(anchor, box, items)
         if place and not any(role == "tooltip" and overlaps(rect, place)
                              for _, rect, _, _, role in controls):
             return place
-    return None
+        return None
+
+    return choose_composer_group(client, hwnd, matches, choose)
 
 
 def markers():
@@ -177,37 +181,34 @@ def markers():
 
 
 def locate(client, window, threads):
-    import sqlite3
-    try:
-        routes = window_routes()
-        active = [key for key in threads if key in routes]
-        if not active:
+    """Return None for a definite mismatch or no space. Let transient read errors propagate."""
+    routes = window_routes()
+    active = [key for key in threads if key in routes]
+    if not active:
+        return None
+    names = titles(routes)
+    for thread in active:
+        title = names.get(thread)
+        if not title or list(names.values()).count(title) != 1:
+            continue
+        controls = find_controls(client, window[0], [(30005, title)]+markers(), details=True)
+        # A sidebar entry alone does not identify the active document. Try every candidate.
+        if not document_matches(window, controls):
+            continue
+        if any(role in ("dialog", "alertdialog", "menu", "listbox") for *_, role in controls):
             return None
-        names = titles(routes)
-        for thread in active:
-            title = names.get(thread)
-            if not title or list(names.values()).count(title) != 1:
-                continue
-            controls = find_controls(client, window[0], [(30005, title)]+markers(), details=True)
-            # A sidebar entry alone does not identify the active document. Try every candidate.
-            if not document_matches(window, controls):
-                continue
-            if any(role in ("dialog", "alertdialog", "menu", "listbox") for *_, role in controls):
-                return None
-            timer = any(role == "timer" for *_, role in controls)
-            hold = False
-            if not timer:
-                pauses = [(30005, text) for text in ("Waiting for approval", "Waiting for input",
-                          "Waiting for your response", "Allow once", "Approve", "Request approval", "Reject")]
-                actions = find_controls(client, window[0], pauses)
-                hold = any(rect[1] >= window[3]+window[5]*.4 and k == 50000 for k, rect, _ in actions)
-            dock = summary_dock(client, window, thread, controls, hold)
-            if dock:
-                return dock
-            anchor = geometry(window, thread, controls, hold)
-            if anchor and timer and not hold:
-                anchor = Anchor(thread, anchor.editor, anchor.scale, False, anchor.stop, True)
-            return available(client, window, anchor, [item for item in controls if item[-1] != "complementary"])
-    except (OSError, ValueError, sqlite3.Error):
-        pass
+        timer = any(role == "timer" for *_, role in controls)
+        hold = False
+        if not timer:
+            pauses = [(30005, text) for text in ("Waiting for approval", "Waiting for input",
+                      "Waiting for your response", "Allow once", "Approve", "Request approval", "Reject")]
+            actions = find_controls(client, window[0], pauses)
+            hold = any(rect[1] >= window[3]+window[5]*.4 and k == 50000 for k, rect, _ in actions)
+        dock = summary_dock(client, window, thread, controls, hold)
+        if dock:
+            return dock
+        anchor = geometry(window, thread, controls, hold)
+        if anchor and timer and not hold:
+            anchor = Anchor(thread, anchor.editor, anchor.scale, False, anchor.stop, True)
+        return available(client, window, anchor, [item for item in controls if item[-1] != "complementary"])
     return None

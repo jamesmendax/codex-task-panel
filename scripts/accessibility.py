@@ -152,3 +152,33 @@ def interior(client, hwnd, role, box):
                 all_items = managed(stack, client, 21)
                 return bounds(stack, client, element, all_items, 256, True)
     return []
+
+
+def choose_composer_group(client, hwnd, matches, choose):
+    """Reuse live group elements from one scan, including for the child query."""
+    if not desktop_window(hwnd):
+        return None
+    with ExitStack() as stack:
+        root = managed(stack, client, 6, (pointer,), hwnd)
+        query = condition(stack, client, 30101, "group")
+        cache = managed(stack, client, 20)
+        for key in (30001, 30022):
+            invoke(cache, 3, (integer,), key)
+        groups = managed(stack, root, 8, (integer, pointer, pointer), 4, query, cache)
+        count = read(groups, 3, integer)
+        if count > 512:
+            return None
+        candidates = []
+        for number in range(count):
+            element = managed(stack, groups, 4, (integer,), number)
+            box = read(element, 75, w.RECT)
+            if box[2] > box[0] and box[3] > box[1] and matches(box) and not read(element, 70, integer):
+                candidates.append((box[2] - box[0], box, number, element))
+        if candidates:
+            all_items = managed(stack, client, 21)
+            for _, box, _, element in sorted(candidates)[:2]:
+                items = bounds(stack, client, element, all_items, 256, True)
+                result = choose(box, items)
+                if result is not None:
+                    return result
+    return None
